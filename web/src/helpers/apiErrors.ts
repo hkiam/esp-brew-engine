@@ -9,7 +9,7 @@ type TFn = (key: string, named?: Record<string, unknown>) => string;
 type TeFn = (key: string) => boolean;
 
 // Codes, deren message wertvolle Details enthält (Liste der Konflikte, Bereich …)
-const DETAIL_CODES = new Set(["INVALID", "OUT_OF_RANGE", "CONFIG_FAULT", "NVS_ERROR", "HTTP"]);
+const DETAIL_CODES = new Set(["INVALID", "OUT_OF_RANGE", "CONFIG_FAULT", "NVS_ERROR", "HTTP", "LIMIT", "NO_SENSOR", "NO_HEATER", "RUNNING", "PUMP_CONFLICT"]);
 
 export const apiErrorText = (t: TFn, te: TeFn, r: Pick<IApiResult, "code" | "message"> | null | undefined, fallbackKey = "general.command_failed"): string => {
   const code = r?.code;

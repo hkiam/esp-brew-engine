@@ -146,7 +146,7 @@ onBeforeUnmount(() => document.removeEventListener("fullscreenchange", onFs));
           <v-btn v-if="live.running && live.waitingConfirm" color="warning" variant="flat" size="x-large" :prepend-icon="mdiCheck" :disabled="!brew.canCommand.value" @click="brew.confirmStep()">
             {{ t("control.confirm") }}
           </v-btn>
-          <v-btn v-if="live.running" color="error" variant="flat" size="x-large" :prepend-icon="mdiStop" :disabled="brew.busy.value" @click="brew.stopProgram">{{ t("control.stop") }}</v-btn>
+          <v-btn v-if="live.running || live.appSession" color="error" variant="flat" size="x-large" :prepend-icon="mdiStop" :disabled="brew.stopping.value" :loading="brew.stopping.value" @click="brew.stopProgram">{{ t("control.stop") }}</v-btn>
         </div>
       </section>
     </div>

@@ -4,7 +4,11 @@
  *
  * Sicherheitsregeln:
  *  - Kein Befehl wird implizit gesendet; Stop/Überspringen/Quittieren/Verwerfen nur mit Rückfrage.
- *  - Ein Befehl gleichzeitig (busy ist global), kein Doppelklick.
+ *  - Ein Befehl gleichzeitig (busy ist global), kein Doppelklick. busy zählt die laufenden Befehle:
+ *    ein erzwungener Befehl (force), der fertig wird, gibt die Sperre nicht frei, solange noch ein
+ *    anderer Befehl unterwegs ist.
+ *  - Stop wird NIE durch andere Befehle gesperrt (force); nur ein eigener Merker (stopping) verhindert
+ *    einen doppelten Stop durch Doppeltipp.
  *  - Ändernde Befehle tragen eine requestId (webConn); bei unklarem Ergebnis wird sofort neu gepollt
  *    und "Ergebnis unklar – Status wird geprüft" gemeldet statt "Fehler".
  *  - Überspringen/Verlängern senden expectedStep: hat die Rast inzwischen gewechselt, lehnt die
@@ -22,7 +26,11 @@ import { useLiveStore } from "@/store/live";
 import { computed, inject, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
-const busy = ref(false);
+// Anzahl laufender Befehle (nicht nur ein Merker: siehe force in send)
+const inFlight = ref(0);
+const busy = computed(() => inFlight.value > 0);
+// Stop läuft gerade (nur gegen Doppeltipp; sperrt keine anderen Befehle und wird von nichts gesperrt)
+const stopping = ref(false);
 
 export const formatDuration = (seconds: number) => {
   const s = Math.max(0, Math.round(seconds));
@@ -48,10 +56,10 @@ export const useBrewCommands = () => {
    * Liefert das Ergebnis (success false bei Fehler); pollt danach immer sofort.
    */
   const send = async (command: string, data: any = null, okText?: string, opts: { quiet?: boolean; force?: boolean } = {}): Promise<IApiResult> => {
-    if (busy.value && !opts.force) {
+    if (inFlight.value > 0 && !opts.force) {
       return { success: false, data: null, message: "busy", code: "BUSY" };
     }
-    busy.value = true;
+    inFlight.value += 1;
     try {
       const r = await webConn.doPostRequest({ command, data });
       if (!r.success) {
@@ -66,21 +74,29 @@ export const useBrewCommands = () => {
       }
       return r;
     } finally {
-      busy.value = false;
+      inFlight.value = Math.max(0, inFlight.value - 1);
       live.pollNow();
     }
   };
 
   const stopProgram = async () => {
+    if (stopping.value) {
+      return;
+    }
     const ok = await askConfirm({
       title: t("control.stop_title"),
       text: t("control.confirm_stop"),
       action: t("control.stop_action"),
       color: "error",
     });
-    if (ok) {
+    if (ok && !stopping.value) {
       // Stop wartet nie auf andere Befehle (force) und braucht nie eine PIN
-      await send("Stop", null, t("control.stopped"), { force: true });
+      stopping.value = true;
+      try {
+        await send("Stop", null, t("control.stopped"), { force: true });
+      } finally {
+        stopping.value = false;
+      }
     }
   };
 
@@ -108,7 +124,30 @@ export const useBrewCommands = () => {
     await send("ExtendStep", data, t("control.extended", { min: minutes }));
   };
 
-  const pauseResume = () => send(live.paused ? "Resume" : "Pause");
+  /*
+   * Pause/Fortsetzen: der Befehl richtet sich nach der Beschriftung, die beim Tippen angezeigt war
+   * (data-paused am Knopf bzw. übergebener Wert), nicht nach dem Live-Zustand beim Senden.
+   * Hat sich der Zustand inzwischen geändert, wird nichts gesendet, sondern neu gepollt.
+   */
+  const pauseResume = async (shown: boolean | Event) => {
+    let shownPaused: boolean | null = null;
+    if (typeof shown === "boolean") {
+      shownPaused = shown;
+    } else {
+      const v = (shown?.currentTarget as HTMLElement | null)?.dataset?.paused;
+      shownPaused = v === "true" ? true : v === "false" ? false : null;
+    }
+    if (shownPaused == null) {
+      return;
+    }
+    if (shownPaused !== live.paused) {
+      // Anzeige war veraltet: lieber nichts senden als das Gegenteil des Gemeinten
+      toast(t("control.state_changed_retry"), "warning");
+      live.pollNow();
+      return;
+    }
+    await send(shownPaused ? "Resume" : "Pause");
+  };
 
   // Wartende Bestätigung (Malz zugegeben, Läutern fertig …) bestätigen und das Ereignis quittieren
   const confirmStep = async (seq?: number) => {
@@ -139,7 +178,7 @@ export const useBrewCommands = () => {
     return false;
   };
 
-  return { busy, canCommand, send, stopProgram, skipStep, extendStep, pauseResume, confirmStep, ackNotification, ackFault };
+  return { busy, stopping, canCommand, send, stopProgram, skipStep, extendStep, pauseResume, confirmStep, ackNotification, ackFault };
 };
 
 // Kurzbezeichnungen und Phasen für Kopfzeile, Cockpit und Kesselansicht

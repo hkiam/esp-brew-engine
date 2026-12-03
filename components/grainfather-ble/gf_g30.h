@@ -30,6 +30,9 @@ namespace gf
 constexpr size_t kLineLen = 17;    // Länge jeder Controller-Zeile
 constexpr size_t kCommandLen = 19; // Länge eines App-Befehls (gepaddet)
 constexpr char kPadChar = 'Z';
+// Verzögerter Heizstart höchstens 24 h im Voraus (früher bis 9999 min = 7 Tage, auch ohne verbundene App)
+constexpr int kMaxDelayMinutes = 24 * 60;
+constexpr float kMaxRecipeTempC = 105.0f; // höchste Temperatur aus App-Rezept/-Befehlen (Siedepunkt max. 105)
 
 struct Activity
 {
@@ -81,6 +84,8 @@ struct Plan
 
 // Parst die Zeilen eines Rezept-Uploads (Port von manual-controller.parseRecipeCommands der App)
 std::optional<Plan> parseRecipe(const std::vector<std::string> &lines);
+// Wertebereiche eines Rezepts prüfen (Temperaturen 0..kMaxRecipeTempC, Zeiten 0..999 min)
+bool recipePlausible(const Plan &p);
 
 // Gewünschte Stellgrößen für die Hardware
 struct Outputs
@@ -93,6 +98,7 @@ struct Outputs
     uint8_t manualPowerPercent = 100;
     bool sessionActive = false;     // Rezept-Session (Auto-Modus) läuft
     float boilTempC = 100.0f;       // Siedepunkt (App-Befehl 'E')
+    bool delayedStart = false;      // verzögerter Heizstart geplant (heizt später von selbst)
 };
 
 enum class Alarm
@@ -141,6 +147,8 @@ public:
     // Lokaler Stop am Gerät (Web, Taster, Schutzabschaltung): Heizung aus, wie "K0" der App.
     // Die Session bleibt erhalten; die App sieht den Zustand in der Statuszeile.
     void forceHeatOff();
+    // lokaler Stopp: Session, Timer und verzögerten Start beenden (kein automatisches Wiederheizen)
+    void localStop();
 
 private:
     struct Timer
@@ -159,6 +167,21 @@ private:
     std::vector<std::string> recipeLines;
     int recipeMashSteps = 0;
     float recipeIdleS = 0; // Abbruch eines unvollständigen Uploads nach Timeout
+    float recipeTotalS = 0; // Gesamtdauer des Uploads (höchstens 20 s)
+    // Nach einem abgebrochenen Upload werden die restlichen Rezeptzeilen verworfen, bis die App 2 s
+    // schweigt (höchstens 25 s). Sonst würden sie als Befehle ausgeführt (Name "Bock" -> "B" =
+    // verzögerter Heizstart, "Hefe" -> "H" = Heizung ein). Nur K0/Q1 wirken in dieser Zeit.
+    bool discardingRecipe = false;
+    float discardIdleS = 0;
+    float discardTotalS = 0;
+    void abortUpload();
+    // Nach "Heizung aus" (K0/H) im Auto-Modus heizt die Session nicht von selbst wieder (Stufenwechsel,
+    // Rampenstart, Ablauf eines verzögerten Starts), bis ein ausdrücklicher Befehl kommt
+    // (K1, H ein, N, c, SET, neues Rezept). Früher schaltete der nächste Stufenwechsel die Heizung ein.
+    bool heatLocked = false;
+    void cancelDelayedStart();
+    void commandInner(const std::string &cmd);
+    void tickInner(float dt, float tempC);
 
     float boilTemp = 100.0f;
     float currentTemp = std::numeric_limits<float>::quiet_NaN();

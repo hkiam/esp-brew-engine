@@ -41,7 +41,21 @@ watch(model, (v) => {
   }
 });
 
-const rule = { min: props.min, max: props.max, minExclusive: props.minExclusive, integer: props.integer };
+// Bereich reaktiv aus den Props (z. B. max ändert sich mit der Temperatureinheit °C/°F)
+const rule = computed(() => ({ min: props.min, max: props.max, minExclusive: props.minExclusive, integer: props.integer }));
+
+// Bereich geändert: steht im Feld ein Wert, der nicht mehr erlaubt ist, gilt die Eingabe als ungültig
+// (null, wird nie gesendet); ist er wieder erlaubt, wird er übernommen
+watch(rule, (r) => {
+  const n = parseDecimal(text.value);
+  if (n == null) {
+    return;
+  }
+  const next = inRange(n, r) ? n : null;
+  if (model.value !== next) {
+    model.value = next;
+  }
+});
 
 const errorText = (s: string): string | true => {
   if (s.trim() === "") {
@@ -54,7 +68,7 @@ const errorText = (s: string): string | true => {
   if (props.integer && !Number.isInteger(n)) {
     return t("general.integer_required");
   }
-  if (!inRange(n, rule)) {
+  if (!inRange(n, rule.value)) {
     if (props.min != null && props.max != null) {
       return props.minExclusive ? t("general.value_range_excl", { min: props.min, max: props.max }) : t("general.value_range", { min: props.min, max: props.max });
     }
@@ -66,12 +80,16 @@ const errorText = (s: string): string | true => {
   return true;
 };
 
-const rules = computed(() => [(v: string) => errorText(String(v ?? ""))]);
+// neue Regel-Liste bei geändertem Bereich, damit die Fehleranzeige nachzieht
+const rules = computed(() => {
+  void rule.value;
+  return [(v: string) => errorText(String(v ?? ""))];
+});
 
 const onInput = (v: string) => {
   text.value = v;
   const n = parseDecimal(v);
-  model.value = n != null && inRange(n, rule) ? n : null;
+  model.value = n != null && inRange(n, rule.value) ? n : null;
 };
 </script>
 

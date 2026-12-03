@@ -190,6 +190,7 @@ void recipeTimeout()
     r.send("0,0,0,0,0,");
     r.run(4); // App bricht ab
     CHECK(!r.ctl.autoMode());
+    r.run(3); // nach 2 s Funkstille gelten Eingaben wieder als Befehle
     r.send("L1"); // muss wieder als Befehl gelten, nicht als Rezeptzeile
     CHECK(r.ctl.outputs().pump);
     r.recipe(kRecipe); // neuer Upload funktioniert
@@ -222,7 +223,7 @@ void manualMode()
     CHECK(r.ctl.outputs().setPointC == 55.0f);
 
     r.send("$500"); // Begrenzung
-    CHECK(r.ctl.outputs().setPointC == 120.0f);
+    CHECK(r.ctl.outputs().setPointC == gf::kMaxRecipeTempC);
     r.send("E70");
     CHECK(r.ctl.boilTempC() == 80.0f);
     r.send("K0");
@@ -292,6 +293,262 @@ void localStop()
     CHECK(r.ctl.outputs().heat);
 }
 
+void localStopEndsSession()
+{
+    std::puts("Lokaler Stopp beendet die Session: kein Wiederheizen beim Stufenwechsel");
+    Rig r;
+    r.recipe({"R60,2,18.5,12,", "0,0,0,0,1,", "STOP", "0,0,0,0,", "65:1,", "72:1,"}); // skip_start
+    r.temp = 65.0f;
+    r.send("T"); // Malz eingemaischt -> Rasttimer läuft
+    r.run(5);
+    CHECK(r.ctl.outputs().heat);
+    r.ctl.localStop();
+    CHECK(!r.ctl.outputs().heat && !r.ctl.outputs().sessionActive);
+    for (int i = 0; i < 300; i++) // früher nach ~70 s: Stufe 2, heat=1
+    {
+        r.run(1);
+        CHECK(!r.ctl.outputs().heat);
+    }
+    r.send("K1"); // erst ein ausdrücklicher App-Befehl heizt wieder
+    CHECK(r.ctl.outputs().heat);
+}
+
+void localStopCancelsDelayedStart()
+{
+    std::puts("Lokaler Stopp bricht einen verzögerten Heizstart ab");
+    Rig r;
+    r.send("$70,");
+    r.send("B1,0,");
+    CHECK(!r.ctl.outputs().heat && r.ctl.outputs().delayedStart);
+    r.ctl.localStop();
+    CHECK(!r.ctl.outputs().delayedStart);
+    r.run(180);
+    CHECK(!r.ctl.outputs().heat);
+}
+
+void interactionCancelsTimer()
+{
+    std::puts("Sprung zu einer Interaktion beendet den laufenden Timer");
+    Rig r;
+    r.recipe({"R60,2,18.5,12,", "0,0,0,0,1,", "SKIP", "0,0,0,0,", "65:30,", "72:30,"});
+    r.temp = 65.0f;
+    r.send("T");
+    r.run(60);
+    r.send("c3,");
+    r.run(40 * 60);
+    CHECK(!r.ctl.outputs().boil); // früher: Rasttimer lief ab -> Kochen ohne SET
+    CHECK(r.ctl.activity().interactionCode == 3);
+}
+
+void recipeLimits()
+{
+    std::puts("Rezept: unplausible Werte und verrutschte Zeilen werden abgelehnt");
+    {
+        Rig r;
+        r.recipe({"R60,1,18.5,12,", "0,0,0,0,1,", "HOT", "0,0,0,0,", "1e9:60,"});
+        CHECK(!r.ctl.autoMode() && !r.ctl.outputs().heat);
+    }
+    {
+        Rig r;
+        r.recipe({"R60,2,18.5,12,", "0,0,0,0,1,", "SHIFT", "0,0,0,0,", "65:60,"}); // Zeile fehlt
+        r.run(5);                                                                // Upload läuft ab
+        CHECK(!r.ctl.autoMode());
+    }
+    {
+        Rig r;
+        r.send("$200,");
+        CHECK(r.ctl.outputs().setPointC <= gf::kMaxRecipeTempC);
+    }
+}
+
+void safetyDuringUpload()
+{
+    std::puts("K0 während eines Rezept-Uploads schaltet die Heizung aus");
+    Rig r;
+    r.send("$60,");
+    r.send("K1");
+    CHECK(r.ctl.outputs().heat);
+    r.send("R60,7,18.5,12,");
+    r.send("K0");
+    CHECK(!r.ctl.outputs().heat);
+}
+
+void abortedUploadNotExecuted()
+{
+    std::puts("Abgebrochener Upload: restliche Rezeptzeilen werden nicht als Befehle ausgeführt");
+    {
+        Rig r; // Timeout mitten im Upload, danach kommt die Namenszeile "Bock" (= B, verzögerter Start)
+        r.send("$65,");
+        r.send("R60,1,18.5,12,");
+        r.send("0,0,0,0,0,");
+        r.run(4);
+        r.send("Bock Dunkel");
+        r.send("0,0,0,0,");
+        r.send("65:60,");
+        CHECK(!r.ctl.outputs().delayedStart);
+        r.run(180);
+        CHECK(!r.ctl.outputs().heat);
+    }
+    {
+        Rig r; // lokaler Stopp während des Uploads, danach "Hefe..." (= H, Heizung umschalten)
+        r.send("$65,");
+        r.send("R60,1,18.5,12,");
+        r.send("0,0,0,0,0,");
+        r.ctl.localStop();
+        r.send("Hefeweizen");
+        CHECK(!r.ctl.outputs().heat);
+        r.send("K0"); // Sicherheitsbefehle wirken weiterhin
+        r.run(3);
+        r.send("K1"); // nach der Funkstille gelten Befehle wieder
+        CHECK(r.ctl.outputs().heat);
+    }
+    {
+        Rig r; // K0 an der Stelle der Namenszeile
+        r.send("$65,");
+        r.send("K1");
+        r.send("R60,1,18.5,12,");
+        r.send("0,0,0,0,0,");
+        r.send("K0");
+        CHECK(!r.ctl.outputs().heat);
+        r.send("0,0,0,0,");
+        r.send("65:60,");
+        CHECK(!r.ctl.autoMode() && !r.ctl.outputs().heat);
+    }
+}
+
+void heatOffCancelsDelayedStart()
+{
+    std::puts("K0/H (aus) brechen einen geplanten Heizstart ab");
+    {
+        Rig r;
+        r.send("$65,");
+        r.send("B1,0,");
+        r.send("K0");
+        CHECK(!r.ctl.outputs().delayedStart);
+        r.run(180);
+        CHECK(!r.ctl.outputs().heat);
+    }
+    {
+        Rig r;
+        r.recipe({"R60,1,18.5,12,", "0,0,0,1,0,", "DELAY", "0,0,0,0,", "65:60,", "2,0,"});
+        CHECK(r.ctl.outputs().delayedStart);
+        r.send("K0");
+        r.run(200);
+        CHECK(!r.ctl.outputs().heat);
+    }
+    {
+        Rig r; // Verzögerung über 24 h wird begrenzt
+        r.send("B100000,0,");
+        CHECK(r.ctl.activity().delayedHeatMode);
+        r.run(24 * 3600 - 120);
+        CHECK(r.ctl.activity().delayedHeatMode);
+        Rig q;
+        q.recipe({"R60,1,18.5,12,", "0,0,0,1,0,", "DELAY", "0,0,0,0,", "65:60,", "2000,0,"});
+        CHECK(!q.ctl.autoMode());
+    }
+}
+
+void heatOffHoldsAcrossStages()
+{
+    std::puts("K0 in der Rezept-Session: nächster Stufenwechsel heizt nicht von selbst");
+    Rig r;
+    r.recipe({"R60,2,18.5,12,", "0,0,0,0,1,", "LOCK", "0,0,0,0,", "65:1,", "72:30,"}); // skip_start
+    r.temp = 65.0f;
+    r.send("T");
+    r.run(5);
+    CHECK(r.ctl.outputs().heat);
+    r.send("K0");
+    for (int i = 0; i < 300; i++) // Rast 1 läuft ab -> Stufe 2 (früher: heat=1, Rampe auf 72 °C)
+    {
+        r.run(1);
+        CHECK(!r.ctl.outputs().heat);
+    }
+    r.send("K1"); // ausdrücklich wieder ein
+    CHECK(r.ctl.outputs().heat);
+}
+
+void cancelTimerCancelsDelayedStart()
+{
+    std::puts("C beendet auch einen verzögerten Start (späterer Timer heizt nicht)");
+    Rig r;
+    r.send("$65,");
+    r.send("B30,0,");
+    r.send("C");
+    CHECK(!r.ctl.outputs().delayedStart);
+    r.send("S1,");
+    r.run(120);
+    CHECK(!r.ctl.outputs().heat);
+}
+
+void namesNeverCommands()
+{
+    std::puts("Rezeptzeilen sind nie gültige Befehle, auch nach langer Stockung");
+    Rig r;
+    r.send("$65,");
+    r.send("R60,1,18.5,12,");
+    r.send("0,0,0,0,0,");
+    r.run(10); // Upload abgebrochen, Verwerfen beendet
+    r.send("Hefeweizen");
+    r.send("Bock Dunkel");
+    r.send("0,0,0,0,");
+    r.send("65:60,");
+    r.run(120);
+    CHECK(!r.ctl.outputs().heat && !r.ctl.outputs().delayedStart);
+    r.send("K1"); // echte Befehle gelten
+    CHECK(r.ctl.outputs().heat);
+    r.send("H"); // H ohne Rest gilt
+    CHECK(!r.ctl.outputs().heat);
+}
+
+void shutoffDuringDiscard()
+{
+    std::puts("Während des Verwerfens wirken abschaltende Befehle; neuer Upload möglich");
+    Rig r;
+    r.send("$65,");
+    r.send("K1");
+    r.send("R60,1,18.5,12,");
+    r.send("0,0,0,0,0,");
+    r.run(4); // Timeout -> Verwerfen
+    r.send("H");
+    CHECK(!r.ctl.outputs().heat);
+    r.send("K1"); // einschalten wird verworfen
+    CHECK(!r.ctl.outputs().heat);
+    r.recipe(kRecipe); // App wiederholt den Upload sofort
+    CHECK(r.ctl.autoMode());
+    CHECK(r.ctl.activity().interactionCode == 1);
+}
+
+void refillTurnsHeatOff()
+{
+    std::puts("Sprung zu \"Wasser einfüllen\" bzw. Stufe 0 schaltet Heizung und Pumpe aus");
+    Rig r;
+    r.recipe(kRecipe);
+    r.send("N4,0,0,0,1"); // Kochen
+    CHECK(r.ctl.outputs().heat);
+    r.send("c1,");
+    CHECK(!r.ctl.outputs().heat && !r.ctl.outputs().pump);
+    r.send("N4,0,0,0,1");
+    r.send("N0,0,0,0,0");
+    CHECK(!r.ctl.outputs().heat);
+}
+
+void numericLimits()
+{
+    std::puts("Zahlen: kein Überlauf bei B/W, unbekannte Stufe ignoriert");
+    Rig r;
+    r.send("$60,");
+    r.send("B2147483647,2147483647,");
+    CHECK(!r.ctl.outputs().heat); // früher: Überlauf -> 1 s -> sofort heizen
+    r.run(5);
+    CHECK(!r.ctl.outputs().heat);
+    Rig q;
+    q.recipe(kRecipe);
+    bool heatBefore = q.ctl.outputs().heat;
+    int stageBefore = q.ctl.activity().stageNumber;
+    q.send("N9,0,0,0,0");
+    CHECK(q.ctl.activity().stageNumber == stageBefore && q.ctl.outputs().heat == heatBefore);
+}
+
 void outOfRange()
 {
     std::puts("Stufen außerhalb des Rezepts");
@@ -319,6 +576,19 @@ int main()
     timerHoldsWithoutSensor();
     garbage();
     localStop();
+    localStopEndsSession();
+    localStopCancelsDelayedStart();
+    interactionCancelsTimer();
+    recipeLimits();
+    safetyDuringUpload();
+    numericLimits();
+    abortedUploadNotExecuted();
+    heatOffCancelsDelayedStart();
+    refillTurnsHeatOff();
+    heatOffHoldsAcrossStages();
+    cancelTimerCancelsDelayedStart();
+    namesNeverCommands();
+    shutoffDuringDiscard();
     outOfRange();
     std::printf("%d/%d Prüfungen bestanden\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;

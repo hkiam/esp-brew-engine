@@ -26,6 +26,8 @@ class SettingsManager
 private:
     nvs_handle_t nvsHandle = 0; // war ein nicht initialisierter Zeiger -> Speicherkorruption
     bool opened = false;
+    std::atomic<int> batchDepth{0};
+    std::atomic<bool> commitPending{false};
     void commit();
     void writeFailed(const string &name, esp_err_t err);
 
@@ -35,6 +37,10 @@ public:
     void FactoryReset();
 
     bool IsOpen() const { return this->opened; }
+    // Mehrere Schreibvorgänge mit einem nvs_commit (z. B. PID-Einstellungen: früher 17 Commits unter
+    // dem Zustands-Lock). Immer paarweise; besser über SettingsBatch (RAII).
+    void BeginBatch();
+    void EndBatch();
     // Schlüssel vorhanden? Liest ohne (anders als Read) einen Standardwert zu schreiben.
     bool Exists(const string &name);
     void Erase(const string &name);
@@ -60,6 +66,15 @@ public:
 
     string Namespace = "Settings";
     std::atomic<uint32_t> WriteErrors{0}; // fehlgeschlagene Schreibvorgänge (NVS voll/defekt)
+};
+
+struct SettingsBatch
+{
+    explicit SettingsBatch(SettingsManager *m) : mgr(m) { mgr->BeginBatch(); }
+    ~SettingsBatch() { mgr->EndBatch(); }
+    SettingsBatch(const SettingsBatch &) = delete;
+    SettingsBatch &operator=(const SettingsBatch &) = delete;
+    SettingsManager *mgr;
 };
 
 #endif /* INCLUDE_SETTINGSMANAGER_H */

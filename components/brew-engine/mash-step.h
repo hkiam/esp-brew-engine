@@ -42,11 +42,11 @@ public:
 
     void from_json(const json &jsonData)
     {
-        this->index = jsonData.at("index").get<int>();
+        this->index = jsonutil::numberAt<int>(jsonData, "index");
         this->name = jsonutil::optString(jsonData, "name", "");
         this->temperature = jsonData.at("temperature").get<float>();
-        this->stepTime = jsonData.at("stepTime").get<int>();
-        this->time = jsonData.at("time").get<int>();
+        this->stepTime = jsonutil::numberAt<int>(jsonData, "stepTime");
+        this->time = jsonutil::numberAt<int>(jsonData, "time");
         this->extendStepTimeIfNeeded = jsonutil::optBool(jsonData, "extendStepTimeIfNeeded", false);
         this->allowBoost = jsonutil::optBool(jsonData, "allowBoost", false);
         this->waitForConfirm = jsonutil::optBool(jsonData, "waitForConfirm", false);

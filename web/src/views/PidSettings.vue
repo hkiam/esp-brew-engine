@@ -3,9 +3,11 @@ import NumberField from "@/components/NumberField.vue";
 import { apiErrorText } from "@/helpers/apiErrors";
 import WebConn from "@/helpers/webConn";
 import { IPidSettings } from "@/interfaces/IPidSettings";
-import { inject, onMounted, ref } from "vue";
+import { useLiveStore } from "@/store/live";
+import { inject, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 const { t, te } = useI18n({ useScope: "global" });
+const live = useLiveStore();
 
 const webConn = inject<WebConn>("webConn");
 
@@ -44,6 +46,26 @@ const pidSettings = ref<PidForm>({
 
 // boostModeUntil (alt, Prozent) wird nicht mehr angezeigt, aber so mitgesendet, wie geladen
 const loadedBoostModeUntil = ref<number>(85);
+
+/*
+ * Während ein Programm läuft, lehnt die Firmware Änderungen dieser Sicherheits-/Kochwerte ab
+ * (code RUNNING). Die Felder sind dann gesperrt, und gesendet werden die geladenen Werte
+ * (unverändert), damit die übrigen PID-Werte trotzdem gespeichert werden können.
+ */
+type RunLockedKey = "boilTemperature" | "maxBoilMinutes" | "maxRunHours" | "maxOvertimeMinutes";
+const RUN_LOCKED: Array<RunLockedKey> = ["boilTemperature", "maxBoilMinutes", "maxRunHours", "maxOvertimeMinutes"];
+const loadedLocked = ref<Record<RunLockedKey, number | null>>({ boilTemperature: null, maxBoilMinutes: null, maxRunHours: null, maxOvertimeMinutes: null });
+// Lauf beginnt, während Änderungen offen sind: Anzeige sofort auf die geladenen Werte zurücksetzen
+watch(
+  () => live.running,
+  (r) => {
+    if (r && loaded.value) {
+      RUN_LOCKED.forEach((k) => {
+        pidSettings.value[k] = loadedLocked.value[k];
+      });
+    }
+  },
+);
 
 const form = ref<any>(null);
 const loading = ref<boolean>(false);
@@ -108,6 +130,9 @@ const getData = async () => {
       kettleVolumeL: withDefault("kettleVolumeL"),
     };
     loadedBoostModeUntil.value = num(d.boostModeUntil) ?? 85;
+    RUN_LOCKED.forEach((k) => {
+      loadedLocked.value[k] = pidSettings.value[k];
+    });
     missingFields.value = missing;
     loaded.value = true;
   } finally {
@@ -124,6 +149,14 @@ const save = async () => {
     return;
   }
   saveError.value = "";
+
+  // Lauf aktiv: gesperrte Felder auf die geladenen Werte zurücksetzen (nie geänderte Werte senden)
+  const runningNow = live.running;
+  if (runningNow) {
+    RUN_LOCKED.forEach((k) => {
+      pidSettings.value[k] = loadedLocked.value[k];
+    });
+  }
 
   const validation = await form.value?.validate();
   const s = pidSettings.value;
@@ -165,6 +198,11 @@ const save = async () => {
       return;
     }
     missingFields.value = [];
+    if (!runningNow) {
+      RUN_LOCKED.forEach((k) => {
+        loadedLocked.value[k] = data[k];
+      });
+    }
     snackbarText.value = t("general.saved");
     snackbar.value = true;
   } finally {
@@ -183,6 +221,8 @@ const save = async () => {
     <v-alert v-if="missingFields.length > 0" type="info" class="mb-4">
       {{ t("pidSettings.defaults_filled", { fields: missingFields.map((f) => t(FIELD_LABELS[f])).join(", ") }) }}
     </v-alert>
+
+    <v-alert v-if="live.running" type="info" class="mb-4">{{ t("pidSettings.locked_while_running") }}</v-alert>
 
     <v-progress-linear v-if="loading && !loaded" indeterminate class="mb-4" />
 
@@ -227,7 +267,7 @@ const save = async () => {
 
       <v-row class="mb-2">
         <v-col cols="12" md="3">
-          <NumberField v-model="pidSettings.boilTemperature" :min="80" :max="105" :decimals="1" :label="t('pidSettings.boil_temperature')"
+          <NumberField v-model="pidSettings.boilTemperature" :disabled="live.running" :min="80" :max="105" :decimals="1" :label="t('pidSettings.boil_temperature')"
             :hint="t('pidSettings.boil_temperature_hint')" persistent-hint />
         </v-col>
         <v-col cols="12" md="3">
@@ -278,15 +318,15 @@ const save = async () => {
 
       <v-row class="mb-2">
         <v-col cols="12" md="4">
-          <NumberField v-model="pidSettings.maxBoilMinutes" :min="30" :max="600" integer :label="t('pidSettings.max_boil_minutes')" suffix="min"
+          <NumberField v-model="pidSettings.maxBoilMinutes" :disabled="live.running" :min="30" :max="600" integer :label="t('pidSettings.max_boil_minutes')" suffix="min"
             :hint="t('pidSettings.max_boil_minutes_hint')" persistent-hint />
         </v-col>
         <v-col cols="12" md="4">
-          <NumberField v-model="pidSettings.maxRunHours" :min="1" :max="24" integer :label="t('pidSettings.max_run_hours')" suffix="h"
+          <NumberField v-model="pidSettings.maxRunHours" :disabled="live.running" :min="1" :max="24" integer :label="t('pidSettings.max_run_hours')" suffix="h"
             :hint="t('pidSettings.max_run_hours_hint')" persistent-hint />
         </v-col>
         <v-col cols="12" md="4">
-          <NumberField v-model="pidSettings.maxOvertimeMinutes" :min="10" :max="600" integer :label="t('pidSettings.max_overtime_minutes')" suffix="min"
+          <NumberField v-model="pidSettings.maxOvertimeMinutes" :disabled="live.running" :min="10" :max="600" integer :label="t('pidSettings.max_overtime_minutes')" suffix="min"
             :hint="t('pidSettings.max_overtime_minutes_hint')" persistent-hint />
         </v-col>
       </v-row>

@@ -48,7 +48,7 @@ public:
     void from_json(const json &jsonData)
     {
         this->name = jsonutil::optString(jsonData, "name", "");
-        this->timeFromStart = jsonData.at("timeFromStart").get<int>();
+        this->timeFromStart = jsonutil::numberAt<int>(jsonData, "timeFromStart");
         this->buzzer = jsonutil::optBool(jsonData, "buzzer", true);
         this->done = false; // this can never come from json, always from control loop
         this->message = jsonutil::optString(jsonData, "message", this->message);

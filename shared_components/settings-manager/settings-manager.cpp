@@ -88,8 +88,23 @@ void SettingsManager::Erase(const string &name)
     }
 }
 
+void SettingsManager::BeginBatch() { this->batchDepth++; }
+
+void SettingsManager::EndBatch()
+{
+    if (this->batchDepth > 0 && --this->batchDepth == 0 && this->commitPending.exchange(false))
+    {
+        this->commit();
+    }
+}
+
 void SettingsManager::commit()
 {
+    if (this->batchDepth > 0)
+    {
+        this->commitPending = true; // gesammelt beim Ende des Blocks
+        return;
+    }
     esp_err_t err = nvs_commit(this->nvsHandle);
     if (err != ESP_OK)
     {
@@ -98,8 +113,9 @@ void SettingsManager::commit()
     }
 }
 
-// Gemeinsame Logik: Wert vorhanden -> zurückgeben; nicht vorhanden -> Default speichern;
-// anderer Fehler -> Default zurückgeben, gespeicherten Wert aber NICHT überschreiben.
+// Gemeinsame Logik: Wert vorhanden -> zurückgeben; nicht vorhanden -> Default (nicht speichern:
+// früher schrieb z. B. GetSystemSettings unter dem Zustands-Lock ins NVS, und ein geänderter
+// Firmware-Standard wirkte nie); anderer Fehler -> Default, gespeicherten Wert NICHT überschreiben.
 template <typename T, typename Getter>
 static T readScalar(bool opened, nvs_handle_t handle, const string &name, T defaultValue, Getter getter, SettingsManager *mgr)
 {
@@ -113,11 +129,7 @@ static T readScalar(bool opened, nvs_handle_t handle, const string &name, T defa
     {
         return value;
     }
-    if (err == ESP_ERR_NVS_NOT_FOUND)
-    {
-        mgr->Write(name, defaultValue);
-    }
-    else
+    if (err != ESP_ERR_NVS_NOT_FOUND)
     {
         ESP_LOGE(TAG, "Error reading Setting %s: %s", name.c_str(), esp_err_to_name(err));
     }
@@ -134,8 +146,7 @@ string SettingsManager::Read(const string &name, const string &defaultValue)
     esp_err_t err = nvs_get_str(this->nvsHandle, name.c_str(), NULL, &size);
     if (err == ESP_ERR_NVS_NOT_FOUND)
     {
-        this->Write(name, defaultValue);
-        return defaultValue;
+        return defaultValue; // Standardwert nicht schreiben: Lesen soll den Flash nicht beschreiben
     }
     if (err != ESP_OK || size == 0)
     {
@@ -164,8 +175,7 @@ vector<uint8_t> SettingsManager::Read(const string &name, const vector<uint8_t> 
     esp_err_t err = nvs_get_blob(this->nvsHandle, name.c_str(), NULL, &size);
     if (err == ESP_ERR_NVS_NOT_FOUND)
     {
-        this->Write(name, defaultValue);
-        return defaultValue;
+        return defaultValue; // Standardwert nicht schreiben: Lesen soll den Flash nicht beschreiben
     }
     if (err != ESP_OK || size == 0)
     {

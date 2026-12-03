@@ -72,10 +72,13 @@ public:
         c.pump = o.pump;
         c.session = o.sessionActive;
         c.boilTempC = o.boilTempC;
+        c.delayedStart = o.delayedStart;
         engine->SetExternalControl(c);
     }
 
     bool consumeStopRequest() override { return engine->ConsumeExternalStopRequest(); }
+    bool consumeAbortRequest() override { return engine->ConsumeExternalAbortRequest(); }
+    void connectionChanged(int connections) override { engine->ExternalConnectionChanged(connections); }
 
     void alarm(gf::Alarm a) override
     {

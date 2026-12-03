@@ -19,6 +19,9 @@
  *  3. "Eingefrorener Messwert": über 10 min exakt derselbe Wert bei >= 80 % Leistung, mindestens
  *     3 K unter dem Ziel und dem Siedepunkt. Ein echter Kessel steigt oder rauscht dabei; ein
  *     hängender Bus oder ein festes Scratchpad nicht. Ergänzt (1) im Bereich 3-5 K unter dem Ziel.
+ *     Zusätzlich unabhängig vom Ziel: 20 min exakt gleich bei >= 50 % Leistung.
+ *
+ *  Zu (1): Der Anstieg zählt ab dem Tiefpunkt im Fenster (Zugaben lassen die Temperatur fallen).
  *
  * Hardwarefrei, auf dem Host testbar (test/plausibility_test.cpp).
  */
@@ -45,12 +48,15 @@ public:
     static constexpr int64_t kFrozenWindowUs = 10LL * 60 * 1000000;
     static constexpr double kFrozenMinPercent = 80.0;
     static constexpr double kFrozenEpsilonK = 0.01;
+    static constexpr int64_t kFrozenLongWindowUs = 20LL * 60 * 1000000;
+    static constexpr double kFrozenLongMinPercent = 50.0;
 
     void reset()
     {
         highSinceUs = -1;
         zeroSinceUs = -1;
         frozenSinceUs = -1;
+        frozenLongSinceUs = -1;
     }
 
     // Fehlercode zum letzten gemeldeten Fehler (NO_RISE, RISE_WITHOUT_HEAT, SENSOR_FROZEN)
@@ -70,6 +76,28 @@ public:
 
         bool boilMode = targetC >= boilTempC - 1.0;
         double limit = boilMode ? 80.0 : boilTempC - 3.0;
+
+        // 3b. Eingefrorener Messwert nahe am Ziel: dort griff (3) nicht (erst ab 3 K unter dem Ziel).
+        // Hängt der Wert z. B. 0,5 K unter dem Ziel, treibt der I-Anteil die Leistung hoch, die echte
+        // Temperatur steigt bis zum Kochen. 20 min exakt gleich bei >= 50 % ist kein echter Kessel.
+        if (outputPercent >= kFrozenLongMinPercent && tempC < limit)
+        {
+            if (frozenLongSinceUs < 0 || std::fabs(tempC - frozenLongValue) > kFrozenEpsilonK)
+            {
+                frozenLongSinceUs = nowUs;
+                frozenLongValue = tempC;
+            }
+            else if (nowUs - frozenLongSinceUs >= kFrozenLongWindowUs)
+            {
+                reset();
+                code = "SENSOR_FROZEN";
+                return "Temperature reading frozen while heating (sensor or bus fault?)";
+            }
+        }
+        else
+        {
+            frozenLongSinceUs = -1;
+        }
 
         // 3. Eingefrorener Messwert
         if (outputPercent >= kFrozenMinPercent && tempC < limit && (fixedPower || tempC < targetC - 3.0))
@@ -98,13 +126,23 @@ public:
             {
                 highSinceUs = nowUs;
                 highStartTemp = tempC;
+                highMinTemp = tempC;
+                highRiseBeforeMin = 0;
+                highMaxRise = 0;
             }
             else if (nowUs - highSinceUs >= kNoRiseWindowUs)
             {
                 // nur weit unter dem Ziel: ein schwacher Heizer im Gleichgewicht knapp unter dem
                 // Soll (Wärmeverluste = Heizleistung) ist kein Defekt
                 bool farBelow = fixedPower || targetC - tempC >= kNoRiseMinBelowTargetK;
-                if (tempC < limit && farBelow && tempC - highStartTemp < kNoRiseMinRiseK)
+                // Anstieg: vor dem (letzten) Tiefpunkt erreichter Anstieg oder Anstieg vom Tiefpunkt bis
+                // jetzt. Fällt die Temperatur durch eine Zugabe (Malz, kaltes Wasser), zählt der Anstieg
+                // davor und danach. Früher galt "gefallen und wieder steigend" bzw. ein Einbruch kurz vor
+                // Fensterende als kein Anstieg -> Schutzabschaltung beim Einmaischen. Ein kurzer Ausreißer
+                // nach dem Tiefpunkt zählt nicht (nur der Stand am Fensterende).
+                trackRise(tempC);
+                double rise = std::max(highRiseBeforeMin, tempC - highMinTemp);
+                if (tempC < limit && farBelow && rise < kNoRiseMinRiseK)
                 {
                     reset();
                     code = "NO_RISE";
@@ -113,6 +151,13 @@ public:
                 // Fenster weiterschieben
                 highSinceUs = nowUs;
                 highStartTemp = tempC;
+                highMinTemp = tempC;
+                highRiseBeforeMin = 0;
+                highMaxRise = 0;
+            }
+            else
+            {
+                trackRise(tempC);
             }
         }
         else
@@ -150,6 +195,24 @@ public:
 private:
     int64_t highSinceUs = -1;
     double highStartTemp = 0;
+    double highMinTemp = 0;
+    double highMaxRise = 0;       // größter Anstieg seit dem aktuellen Tiefpunkt
+    double highRiseBeforeMin = 0; // größter Anstieg vor einem deutlichen Einbruch (Zugabe)
+    void trackRise(double tempC)
+    {
+        if (tempC < highMinTemp)
+        {
+            // neuer Tiefpunkt: bisherigen Anstieg merken (nur deutliche Einbrüche > 0,3 K trennen,
+            // sonst hielte Messrauschen einen Ausreißer als "Anstieg davor" fest)
+            if (highMinTemp - tempC > 0.3)
+                highRiseBeforeMin = std::max(highRiseBeforeMin, highMaxRise);
+            highMinTemp = tempC;
+            highMaxRise = 0;
+        }
+        highMaxRise = std::max(highMaxRise, tempC - highMinTemp);
+    }
+    int64_t frozenLongSinceUs = -1;
+    double frozenLongValue = 0;
     int64_t zeroSinceUs = -1;
     double zeroStartTemp = 0;
     int64_t frozenSinceUs = -1;

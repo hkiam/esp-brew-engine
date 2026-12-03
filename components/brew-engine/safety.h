@@ -263,6 +263,72 @@ private:
     int64_t sinceUs = -1;
 };
 
+// ------------------------------------------------------------------ Heizen im Leerlauf
+// Ohne laufendes Programm darf die Temperatur nicht stetig steigen. Tut sie es doch, klebt ein
+// Relais/SSR oder die Ausgangspolarität ist falsch (Heizung "aus" = voll an). Erkennung: Proben
+// alle 30 s über 10 min; anhaltender, nicht abflachender Anstieg oder Übertemperatur.
+// Einfüllen von heißem Wasser (auch langsam, auch mit trägem Fühler in einer Tauchhülse) und
+// Läutern ergeben eine abflachende Kurve bzw. enden innerhalb des Fensters; eine klemmende Heizung
+// steigt dagegen gleichmäßig weiter. Früher (5 min, ohne Abflachungsprüfung) lösten ein träger
+// Fühler und langsames Einfüllen aus.
+class IdleHeatMonitor
+{
+public:
+    static constexpr int64_t kSampleUs = 30LL * 1000000;
+    static constexpr int kSamples = 21; // 0 .. 10 min
+    static constexpr float kStepRiseK = 0.1f;
+    static constexpr int kMinRisingSteps = 18; // von 20 Intervallen
+    static constexpr float kTotalRiseK = 3.0f;
+    static constexpr float kMinLateRatio = 0.6f; // Anstieg im letzten Drittel >= 60 % des ersten
+
+    // true = Fehler. Nur im Leerlauf mit gültigem Messwert aufrufen; sonst reset().
+    bool check(int64_t nowUs, float tempC, float overTempLimitC)
+    {
+        if (!std::isfinite(tempC))
+        {
+            reset();
+            return false;
+        }
+        if (tempC > overTempLimitC)
+            return true;
+        if (count > 0 && nowUs - lastSampleUs < kSampleUs)
+            return false;
+        lastSampleUs = nowUs;
+        if (count < kSamples)
+            samples[count++] = tempC;
+        else
+        {
+            for (int i = 1; i < kSamples; i++)
+                samples[i - 1] = samples[i];
+            samples[kSamples - 1] = tempC;
+        }
+        if (count < kSamples)
+            return false;
+        // anhaltender Anstieg: in mindestens 18 von 20 Intervallen >= 0,1 K, insgesamt >= 3 K und
+        // ohne Abflachen (Anstieg im letzten Drittel mindestens 60 % des Anstiegs im ersten Drittel)
+        int rising = 0;
+        for (int i = 1; i < kSamples; i++)
+            if (samples[i] - samples[i - 1] >= kStepRiseK)
+                rising++;
+        constexpr int third = (kSamples - 1) / 3;
+        float early = samples[third] - samples[0];
+        float late = samples[kSamples - 1] - samples[kSamples - 1 - third];
+        return rising >= kMinRisingSteps && samples[kSamples - 1] - samples[0] >= kTotalRiseK &&
+               late >= kMinLateRatio * early;
+    }
+
+    void reset()
+    {
+        count = 0;
+        lastSampleUs = 0;
+    }
+
+private:
+    float samples[kSamples] = {};
+    int count = 0;
+    int64_t lastSampleUs = 0;
+};
+
 // ------------------------------------------------------------------ Übertemperatur
 // Flüssigkeit kann nicht nennenswert über den Siedepunkt steigen. Höher heißt: Kessel trocken,
 // Fühler am Heizelement oder Kompensation falsch. Absolut höchstens 110 °C.

@@ -12,7 +12,12 @@ export interface IToast {
   // optionaler Knopf (z. B. "Rückgängig")
   actionText?: string;
   action?: () => void;
-  // wird aufgerufen, wenn die Meldung ohne Knopfdruck abläuft oder ersetzt wird
+  /*
+   * wird aufgerufen, wenn die Meldung ohne Knopfdruck abläuft (geschlossen wird). NICHT beim
+   * Ersetzen durch eine neue Meldung: verzögerte Aktionen (z. B. Aufheben einer Übersteuerung) laufen
+   * über eigene Zeitgeber des Aufrufers, damit eine neue Meldung sie weder vorzeitig auslöst noch
+   * verschluckt.
+   */
   onExpire?: () => void;
 }
 
@@ -20,11 +25,9 @@ export const currentToast = ref<IToast | null>(null);
 let seq = 0;
 
 export const toast = (text: string, color = "success", opts: Partial<Omit<IToast, "id" | "text" | "color">> = {}) => {
-  const prev = currentToast.value;
   seq += 1;
+  // die ersetzte Meldung löst bewusst nichts aus (siehe onExpire)
   currentToast.value = { id: seq, text, color, timeout: opts.timeout ?? (color === "error" ? 8000 : 3500), ...opts };
-  // ersetzte Meldung mit ausstehender Aktion: Ablauf auslösen (z. B. verzögertes Aufheben senden)
-  prev?.onExpire?.();
 };
 
 export const closeToast = (id: number, viaAction: boolean) => {

@@ -40,6 +40,10 @@ Response:
 | `PIN_REQUIRED` | PIN missing or wrong |
 | `PIN_LOCKED` | Too many wrong PINs, try again later (`message` contains the seconds) |
 | `NVS_ERROR` | Settings could not be written to flash |
+| `NO_HEATER` | Start refused: no usable heater (pin and power), or heating requires the pump but no pump pin is active |
+| `LIMIT` | Too many/too large schedules (max 30; saved ones max 48 KB, including imported ones max 64 KB), schedule with more than 600 ramp points, boil steps or an extension beyond `maxBoilMinutes` (the message names the limit) |
+| `TOO_DEEP` | Request JSON nested deeper than 16 levels |
+| `LOW_MEMORY` | Not enough free memory for a large response/schedule right now (`GetRunningSchedule`, `GetMashSchedules`, `GetBrewLog`, `SaveMashSchedule`, `SetMashSchedule`); retry |
 | `APP_CONTROL` | Rejected because the Grainfather app controls the kettle |
 | `OTHER` | Internal error (e.g. control tasks could not be started) |
 
@@ -51,7 +55,7 @@ Changing commands may carry a `requestId` (unique per user action, e.g. a random
 remembers the last 16 ids with their response. A repeated request with the same id (e.g. a retry after
 a timeout over weak Wi-Fi) returns the stored response and is **not executed again**. Clients should
 use this for `Start`, `Stop`, `SkipStep`, `ExtendStep`, `Pause`, `Resume`, `Confirm`, `AckNotification`,
-`AckFault`, `ResumeRun`, `DiscardRun`, `SetTemp`, `SetOverrideOutput`.
+`AckFault`, `ResumeRun`, `DiscardRun`, `SetTemp`, `SetOverrideOutput`. The stored response is keyed by command and id.
 
 ## PIN
 
@@ -59,7 +63,13 @@ If a PIN is configured (`apiPin` in system settings), every command except the r
 needs the header `X-Brew-Pin`. Read-only: `Data`, `GetRunningSchedule`, `GetMashSchedules`,
 `GetPIDSettings`, `GetTempSettings`, `GetHeaterSettings`, `GetSystemSettings`, `GetWifiSettings`,
 `GetStackInfo`, `GetBrewLog`. `Stop` is always allowed without PIN (safety).
-After 5 wrong PINs further attempts are refused for 60 s (`PIN_LOCKED`).
+Wrong PINs are counted per client address: after 5 wrong PINs the client is locked for 1 min, each
+further lockout doubles the time (up to 32 min); a missing PIN does not count. More than 20 wrong
+PINs within 10 min (from any addresses) lock PIN entry for 10 min for clients that did not enter
+the correct PIN in the last 12 h (`PIN_LOCKED`). Changing the PIN clears all lockouts.
+
+Request body: at most 16 KB (`400 Request too large`), received within about 4-6 s (4 s total, each read waits at most 2 s); nesting depth at most 16
+(`TOO_DEEP`).
 
 ## Data (polled every 2 s)
 
@@ -76,11 +86,12 @@ After 5 wrong PINs further attempts are refused for 60 s (`PIN_LOCKED`).
 | `manualOverrideOutput` | number/null | Fixed power override |
 | `status` | string | `Idle`, `Running`, `Finished`, `Fault`, `Overtemperature`, `Resumable` |
 | `running`, `paused`, `inOverTime` | bool | |
+| `appSession`, `appDelayedStart` | bool | A Grainfather app session is active (also without running control, e.g. a delayed heat start scheduled by the app); `Stop` ends it |
 | `boostStatus` | 0/1/2 | Off, Boost, Rest |
 | `stirStatus` | string | |
 | `sensorFault` | bool | No valid reading (heating off, schedule on hold) |
 | `fault` | string/null | Last safety shutdown (text) |
-| `faultCode` | string/null | `OVERTEMP`, `NO_RISE`, `RISE_WITHOUT_HEAT`, `SENSOR_FROZEN`, `SENSOR_SPREAD`, `MAX_BOIL_TIME`, `MAX_RUN_TIME`, `MAX_OVERTIME`, `TASK_START`, `OTHER` |
+| `faultCode` | string/null | `OVERTEMP`, `NO_RISE`, `RISE_WITHOUT_HEAT`, `SENSOR_FROZEN`, `SENSOR_SPREAD`, `MAX_BOIL_TIME`, `MAX_RUN_TIME`, `MAX_OVERTIME`, `HOLD_LIMIT`, `TASK_START`, `TASK_EXCEPTION` (internal error in a control task, heating off), `IDLE_HEATING` (temperature rises for 10 min without levelling off (≥ 3 K) or exceeds the over-temperature limit while no program runs: heater outputs are set high-impedance, `configFault` is set and the output polarity must be confirmed again after a restart), `OTHER`. `NO_RISE` uses the largest rise above the running minimum in its 10-min window (additions do not trigger it); `SENSOR_FROZEN` also triggers after 20 min of an identical reading at ≥ 50 % power |
 | `faultAcked` | bool | `false` until `AckFault`; start is refused while a fault is not acknowledged |
 | `configFault` | string/null | Configuration problem that blocks heating (output polarity unconfirmed, pin conflict) |
 | `heatWaitPump` | bool | Heating is held back because the pump is off (interlock) |
@@ -112,16 +123,25 @@ After 5 wrong PINs further attempts are refused for 60 s (`PIN_LOCKED`).
 `events[]`: `{seq, kind, name, message, time, acked}`; `kind` is `notification`, `confirm`
 (a step waits for confirmation), `finished` (program end) or `fault`.
 
-`resume`: `{schedule, stepIndex, stepName, remainingSeconds, savedAt, manualTarget}`
+`resume`: `{schedule, stepIndex, stepName, remainingSeconds, savedAt, manualTarget, paused, overrideTarget}`
 (`schedule` null and `manualTarget` set for a manual run; `remainingSeconds` null when the run was
 still heating up). The engine saves the run every 60 s and at every step change. After a restart
 (power loss, watchdog) it reports `Resumable`, beeps and does **not** heat by itself. `ResumeRun`
 continues at the saved rest: during a hold with the remaining hold time (re-heating first with
 overtime if the kettle cooled down, no second mash-in confirmation), otherwise from the start of the
 rest. Pending notifications keep their remaining time; when the run was saved during a heat-up,
-notifications relative to a rest (`stepStart`/`stepEnd`) follow the restarted rest instead. After a
-confirmed mash-in the resumed run heats to the rest temperature without asking again. A deliberate `Stop` of a running program or a safety shutdown
-deletes the saved run (`Stop` while idle keeps it; use `DiscardRun`). If the controller restarts again
+notifications relative to a rest (`stepStart`/`stepEnd`) follow the restarted rest instead and
+notifications relative to the program start do not fire before the restarted heat-up ends. Remaining
+times saved during overtime count from the planned end of the step. Pause and a manual target
+(`overrideTarget`) are restored. After a
+confirmed mash-in the resumed run heats to the rest temperature without asking again. A deliberate `Stop` of a running program deletes the saved run (`Stop` while idle keeps it; use
+`DiscardRun`). Safety shutdowns that do not argue against continuing keep the run resumable after
+acknowledging (`TASK_EXCEPTION`, `HOLD_LIMIT`, `NO_RISE`, `SENSOR_SPREAD`, `MAX_OVERTIME`); `OVERTEMP`,
+`RISE_WITHOUT_HEAT`, `SENSOR_FROZEN`, `MAX_BOIL_TIME` and `MAX_RUN_TIME` delete it. The boil time
+counted for `maxBoilMinutes` continues after resuming (it is only forgotten after 30 min without boiling
+or a restart). `ResumeRun` applies the
+same checks as `Start` (sensor, heater, schedule, boil limit). While a run can be resumed the
+Grainfather app cannot start heating. If the controller restarts again
 while re-heating to a resumed rest, the saved run still carries the remaining hold time. Runs started by the Grainfather app are not saved. The temperature scale cannot
 be changed while a run can be resumed (`ResumeRun` refuses a run saved in another scale).
 
@@ -133,17 +153,17 @@ Request `data`: `{ "lastDate": <number|null> }`.
 
 | Command | data | Notes |
 |---|---|---|
-| `Start` | `{selectedMashSchedule?: string, startStep?: number}` | Without schedule: manual run with the target set by `SetTemp` before the start (`NO_TARGET` otherwise; a target of a previous run is not reused). A power override set while idle is cleared at the start. `startStep`: start at this rest (0-based), earlier rests and their notifications are skipped. Refused with `FAULT_UNACKED`, `CONFIG_FAULT`, `NO_SENSOR`, `RESUME_PENDING`, `ALREADY_RUNNING`, `PUMP_CONFLICT` (a rest from `startStep` on has pump `off` while heating requires the pump; after a resume such a rest keeps the pump running). |
+| `Start` | `{selectedMashSchedule?: string, startStep?: number}` | Without schedule: manual run with the target set by `SetTemp` before the start (`NO_TARGET` otherwise; a target of a previous run is not reused). A power override set while idle is cleared at the start. `startStep`: start at this rest (0-based), earlier rests and their notifications are skipped. The schedule is validated again (current temperature scale). Refused with `FAULT_UNACKED`, `CONFIG_FAULT`, `NO_SENSOR` (also when a control sensor was not found at boot), `NO_HEATER`, `RESUME_PENDING`, `ALREADY_RUNNING`, `INVALID`, `LIMIT` (boil steps + 15 min exceed `maxBoilMinutes`), `PUMP_CONFLICT` (a rest from `startStep` on has pump `off` while heating requires the pump; after a resume such a rest keeps the pump running). |
 | `Stop` | – | Always allowed |
 | `Pause` / `Resume` | – | While paused the temperature is held by the PID (a running boost ends and is decided again after the pause) |
-| `ExtendStep` | `{minutes: 1-240, expectedStep?: number}` | `minutes` is required |
+| `ExtendStep` | `{minutes: 1-240, expectedStep?: number}` | `minutes` is required. While waiting for the mash-in confirmation the rest ends later (the time is added before the hold time starts, not to the heat-up to the strike temperature; it is not kept if the controller restarts before the hold time starts). Refused with `LIMIT` if a boil would exceed `maxBoilMinutes`. |
 | `SkipStep` | `{expectedStep?: number}` | Notifications inside the skipped part fire immediately |
 | `Confirm` | `{seq?: number}` | Confirms `awaitingConfirm` (malt added, lautering done, …) |
 | `AckNotification` | `{seq: number}` | Acknowledges all events up to `seq`, stops the repeating buzzer |
 | `AckFault` | – | Acknowledges the last safety shutdown |
 | `ResumeRun` | – | Continues the saved run (`resume`) |
 | `DiscardRun` | – | Discards the saved run |
-| `SetTemp` | `{targetTemp: number/null}` | `> 0` and `≤ 110 °C / 230 °F`; `null` clears the override |
+| `SetTemp` | `{targetTemp: number/null}` | `> 0` and `≤ 110 °C / 230 °F`; `null` clears the override. Takes effect immediately, also while paused, held or waiting for a confirmation; in a schedule it applies to the current rest |
 | `SetOverrideOutput` | `{output: 0-100/null}` | `APP_CONTROL` while the Grainfather app owns the run; cleared at start and stop |
 | `StartStir` | `{max, intervalStart, intervalStop}` | minutes |
 | `StopStir` | – | |
@@ -186,7 +206,9 @@ boostModeUntil, boostOffsetK, boilTemperature, boilPower, maxBoilMinutes, maxRun
 
 - `boostOffsetK` (1-30, default 8): boost ends this many kelvin below the target (replaces the percentage `boostModeUntil`, which is still accepted).
 - `maxBoilMinutes` (30-600, default 150): safety limit for continuous boiling; also counted while a fixed power (override or app power) keeps the kettle near the boiling point.
-- `maxRunHours` (1-24, default 6): safety limit for runs without schedule (manual, app).
+- `maxRunHours` (1-24, default 6): safety limit for runs without schedule (manual, app; per mash/boil phase of the app, an app off/on shorter than 30 min does not reset it) and, at least 4 h, for a schedule held by pause or a pending confirmation (`HOLD_LIMIT`; reminder every 30 min; the run can be resumed afterwards).
+- `boilTemperature`, `maxBoilMinutes`, `maxRunHours`, `maxOvertimeMinutes` cannot be changed while a program is running (`RUNNING`); the other values can.
+- Boil point set too high: if the temperature stalls (< 0,2 K in 5 min at full power) within 5 K below it, that temperature counts as the boil point for this boil (notification). Waiting for the confirmation at the end of a boil step (also while paused) holds 5 K below the boil point unless a manual target is set. The boil time counted for `maxBoilMinutes` survives interruptions shorter than 30 min (holding, app off/on).
 - `maxOvertimeMinutes` (10-600, default 180): heating overtime limit of a rest; it does not count while the schedule is paused, held or waiting for a confirmation (a dead heater or a sensor outside the kettle is caught earlier by the plausibility check).
 - `kettleVolumeL` (0-500, 0 = unknown): for the expected heating rate (overtime limit).
 
@@ -197,6 +219,8 @@ which apply after a restart)
 - `heatRequiresPump` (bool, default false): heat only while the pump/stirrer output is on.
 - `apiPin` (string, 4-8 digits, `""` = no PIN, `"********"` = unchanged); `GetSystemSettings` returns `apiPinSet`.
 - `acceptDefaultApPassword` (bool).
+- `invertOutputs` is only applied together with `confirmOutputPolarity: true` (explicit confirmation); otherwise it is ignored.
+- `temperatureScale` (0/1): changing it converts all stored schedules and the target, clears the manual target and the temperature log (only while idle and without a resumable run).
 - `outputPolarityConfirmed` (read only): `invertOutputs` was saved at least once. Until then the
   outputs stay high-impedance and start is refused (`CONFIG_FAULT`).
 - Pin conflicts and unsuitable pins (flash 6-11, UART0 1/3, input-only 34-39 as output) are refused
@@ -208,7 +232,9 @@ which apply after a restart)
 `GetTempSettings` / `SaveTempSettings`: sensors as before plus `rawTemp` (last uncompensated reading,
 °C). `compensateAbsolute` (K, ±10) and `compensateRelative` (0.8-1.2) apply in °C:
 `corrected = (raw + compensateAbsolute) * compensateRelative`; values outside are refused with
-`OUT_OF_RANGE`. `SaveTempSettings` is allowed while running (e.g. to deselect a failed control sensor).
+`OUT_OF_RANGE`. `SaveTempSettings` is allowed while running to deselect a failed control sensor, replace it by another one (deselect the failed one in the same request; only one control sensor afterwards), or change name/colour/visibility; changing a compensation, adding a second control sensor or removing the last connected one is refused with `RUNNING`.
+Newly detected sensors are control sensors only if no control sensor exists yet (several control
+sensors in a RIMS/HERMS can differ by > 10 K while heating and stop the run with `SENSOR_SPREAD`).
 
 Control sensors: if any control sensor fails to read, no new average is formed; after 10 s without a
 valid average heating stops and the schedule holds (`sensorFault`). A control sensor that was lost

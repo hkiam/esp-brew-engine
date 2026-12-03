@@ -4,6 +4,7 @@
 #include "gf_g30.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -42,7 +43,7 @@ int toInt(const std::string &s, int def = 0)
         p++;
     char *end = nullptr;
     long v = std::strtol(p, &end, 10);
-    return end == p ? def : (int)v;
+    return end == p ? def : (int)std::clamp<long>(v, INT_MIN, INT_MAX);
 }
 
 float toNum(const std::string &s, float def = 0)
@@ -107,6 +108,30 @@ std::array<std::string, 4> Activity::lines() const
     return l;
 }
 
+// Rezept nur mit sinnvollen Werten übernehmen. Früher wurden Temperaturen nicht begrenzt (z. B. "1e9"
+// -> Kochen statt Maischen) und eine verlorene Zeile verschob alle folgenden Felder unbemerkt.
+bool recipePlausible(const Plan &p)
+{
+    auto tempOk = [](float t)
+    { return std::isfinite(t) && t >= 0.0f && t <= kMaxRecipeTempC; };
+    auto minutesOk = [](int m)
+    { return m >= 0 && m <= 999; };
+    if (!minutesOk(p.boilTime) || !minutesOk(p.hopStandTime) || p.delayMins < 0 || p.delayMins > kMaxDelayMinutes || p.delaySecs < 0 || p.delaySecs > 59)
+        return false;
+    if (p.strikeTempMode && !tempOk(p.strikeTemperature))
+        return false;
+    for (float t : p.mashTemps)
+        if (!tempOk(t))
+            return false;
+    for (int m : p.mashTimes)
+        if (!minutesOk(m))
+            return false;
+    for (int a : p.boilAdditionTimes)
+        if (!minutesOk(a))
+            return false;
+    return std::isfinite(p.mashWaterL) && std::isfinite(p.spargeWaterL);
+}
+
 std::optional<Plan> parseRecipe(const std::vector<std::string> &lines)
 {
     if (lines.empty() || lines[0].empty() || lines[0][0] != 'R')
@@ -140,14 +165,16 @@ std::optional<Plan> parseRecipe(const std::vector<std::string> &lines)
     for (int i = 0; i < nAdds; i++, idx++)
         p.boilAdditionTimes.push_back(toInt(field(fields(line(idx)), 0)));
     if (p.strikeTempMode)
-        p.strikeTemperature = toNum(field(fields(line(idx++)), 0));
+        p.strikeTemperature = toNum(field(fields(line(idx++)), 0), NAN);
     for (int i = 0; i < nMash; i++, idx++)
     {
         std::string s = line(idx);
         auto colon = s.find(':');
-        std::string t = colon == std::string::npos ? s : s.substr(0, colon);
-        std::string m = colon == std::string::npos ? "" : s.substr(colon + 1);
-        p.mashTemps.push_back(toNum(t));
+        if (colon == std::string::npos)
+            return std::nullopt; // Rastzeile ohne "temp:zeit": Zeilen verrutscht (verlorene Zeile?)
+        std::string t = s.substr(0, colon);
+        std::string m = s.substr(colon + 1);
+        p.mashTemps.push_back(toNum(t, NAN));
         p.mashTimes.push_back(toInt(field(fields(m), 0)));
     }
     if (p.delayedSession && idx < lines.size())
@@ -156,6 +183,8 @@ std::optional<Plan> parseRecipe(const std::vector<std::string> &lines)
         p.delayMins = toInt(field(f, 0));
         p.delaySecs = toInt(field(f, 1));
     }
+    if (!recipePlausible(p))
+        return std::nullopt;
     return p;
 }
 
@@ -169,6 +198,7 @@ void G30Controller::reset()
 {
     currentPlan.reset();
     autoModeOn = false;
+    heatLocked = false;
     stage = 0;
     stageRamp = false;
     interactionMode = false;
@@ -193,6 +223,78 @@ void G30Controller::forceHeatOff()
 {
     heat = false;
     stageRamp = false;
+}
+
+void G30Controller::localStop()
+{
+    // Stop am Gerät (Web, Taster, Schutzabschaltung): die Session endet vollständig. Früher wurde nur
+    // die Heizung ausgeschaltet; Timer, Rastfolge und ein verzögerter Heizstart liefen weiter und
+    // schalteten die Heizung beim nächsten Stufenwechsel bzw. nach der Verzögerung selbst wieder ein.
+    // Weiterheizen geht danach nur mit einem neuen, ausdrücklichen Befehl der App.
+    if (receivingRecipe)
+        abortUpload(); // Rest des Uploads nicht als Befehle ausführen
+    reset();
+}
+
+void G30Controller::abortUpload()
+{
+    receivingRecipe = false;
+    recipeLines.clear();
+    discardingRecipe = true;
+    discardIdleS = 0;
+    discardTotalS = 0;
+}
+
+// "Heizung aus" (K0) und "Session beenden" (Q1), nur mit Füllzeichen/Komma danach
+static bool isSafetyCommand(const std::string &cmd)
+{
+    std::string s = cmd;
+    while (!s.empty() && (s.back() == kPadChar || s.back() == ','))
+        s.pop_back();
+    return s == "K0" || s == "Q1";
+}
+
+// Rest eines Befehls ohne Füllzeichen und abschließende Kommas
+static std::string commandArgs(const std::string &cmd)
+{
+    std::string s = cmd.size() > 1 ? cmd.substr(1) : std::string();
+    while (!s.empty() && (s.back() == kPadChar || s.back() == ','))
+        s.pop_back();
+    return s;
+}
+
+// Aufbau prüfen: bekannter Befehlsbuchstabe, danach nur Zahlenfelder (oder nichts). Damit ist eine
+// Rezeptzeile mit Buchstaben (Name "Hefeweizen", "Bock Dunkel") nie ein gültiger Befehl - unabhängig
+// davon, wie lange ein abgebrochener Upload stockt. Früher lief "Hefe..." als H (Heizung ein).
+static bool wellFormedCommand(const std::string &cmd)
+{
+    static const std::string known = "HPTIFCGMAV!ZXgUDBKLQSWNca$EJfdehR";
+    if (cmd.empty() || known.find(cmd[0]) == std::string::npos)
+        return false;
+    return commandArgs(cmd).find_first_not_of("0123456789.,-") == std::string::npos;
+}
+
+// Befehle, die nur abschalten (wirken auch, während Reste eines abgebrochenen Uploads verworfen werden)
+static bool isShutoffCommand(const std::string &cmd, bool heat, bool pump)
+{
+    if (isSafetyCommand(cmd))
+        return true;
+    std::string args = commandArgs(cmd);
+    switch (cmd.empty() ? 0 : cmd[0])
+    {
+    case 'F':
+    case 'Z':
+    case 'C':
+        return args.empty();
+    case 'L':
+        return args == "0";
+    case 'H':
+        return args.empty() && heat;
+    case 'P':
+        return args.empty() && pump;
+    default:
+        return false;
+    }
 }
 
 std::string G30Controller::phaseName() const
@@ -260,6 +362,7 @@ Outputs G30Controller::outputs() const
     o.manualPowerPercent = manualPowerPct;
     o.sessionActive = autoModeOn;
     o.boilTempC = boilTemp;
+    o.delayedStart = delayedHeatMode;
     return o;
 }
 
@@ -301,6 +404,17 @@ void G30Controller::setTimerJump(int totalMin, float remainingSec)
             if (a > 0 && 60.0f * a > remainingSec && 60.0f * a <= prev)
                 a = 0;
     armBoilAdds();
+}
+
+void G30Controller::cancelDelayedStart()
+{
+    // Früher überstimmte ein geplanter Heizstart ein späteres "Heizung aus": nach Ablauf der
+    // Verzögerung heizte der Kessel trotzdem.
+    if (delayedHeatMode)
+    {
+        delayedHeatMode = false;
+        cancelTimer();
+    }
 }
 
 void G30Controller::cancelTimer()
@@ -502,6 +616,7 @@ void G30Controller::pressSet()
 void G30Controller::pressSetOnUnit()
 {
     int code = interactionCode;
+    heatLocked = false; // SET am Gerät ist ein ausdrücklicher Befehl
     pressSet();
     emitOneOff(oneOffLine('I', std::to_string(code)));
 }
@@ -563,11 +678,26 @@ void G30Controller::checkSpargeAlert()
 // ------------------------------------------------------------------ Zeit
 void G30Controller::tick(float dt, float tempC)
 {
+    tickInner(dt, tempC);
+    if (heatLocked)
+        heat = false; // Timerablauf/Rampenende heizt nach K0 nicht von selbst wieder
+}
+
+void G30Controller::tickInner(float dt, float tempC)
+{
     currentTemp = tempC;
-    if (receivingRecipe && (recipeIdleS += std::max(0.0f, dt)) > 3.0f)
+    if (receivingRecipe)
+        recipeTotalS += std::max(0.0f, dt);
+    if (receivingRecipe && ((recipeIdleS += std::max(0.0f, dt)) > 3.0f || recipeTotalS > 20.0f))
     {
-        receivingRecipe = false; // App hat den Upload abgebrochen
-        recipeLines.clear();
+        abortUpload(); // App hat den Upload abgebrochen; nachkommende Zeilen verwerfen
+    }
+    else if (discardingRecipe)
+    {
+        discardIdleS += std::max(0.0f, dt);
+        discardTotalS += std::max(0.0f, dt);
+        if (discardIdleS > 2.0f || discardTotalS > 25.0f)
+            discardingRecipe = false;
     }
     checkRamp();
     if (dt <= 0 || timer.status != 1 || timer.paused || timer.remaining <= 0)
@@ -636,8 +766,29 @@ void G30Controller::write(const std::string &raw)
     while (!cmd.empty() && (cmd.back() == ' ' || cmd.back() == '\0' || cmd.back() == '\r' || cmd.back() == '\n'))
         cmd.pop_back();
 
+    if (discardingRecipe)
+    {
+        discardIdleS = 0;
+        if (!cmd.empty() && cmd[0] == 'R' && wellFormedCommand(cmd) && fields(cmd.substr(1)).size() >= 4)
+        {
+            discardingRecipe = false; // neuer Upload (App wiederholt ihn)
+            command(cmd);
+        }
+        else if (isShutoffCommand(cmd, heat, pump))
+            command(cmd);
+        return;
+    }
     if (receivingRecipe)
     {
+        // "Heizung aus" (K0) und "Session beenden" (Q1) dürfen nicht als Rezeptzeile verschluckt
+        // werden, auch nicht an der Stelle der Namenszeile (ein Rezeptname "K0"/"Q1" bricht den
+        // Upload dann ab - sicher). Danach werden die restlichen Zeilen verworfen.
+        if (isSafetyCommand(cmd))
+        {
+            abortUpload();
+            command(cmd);
+            return;
+        }
         recipeIdleS = 0;
         recipeLines.push_back(cmd);
         int exp = recipeExpectedLines();
@@ -649,13 +800,23 @@ void G30Controller::write(const std::string &raw)
         }
         return;
     }
-    if (!cmd.empty())
+    if (wellFormedCommand(cmd))
         command(cmd);
 }
 
 void G30Controller::command(const std::string &cmd)
 {
+    commandInner(cmd);
+    if (heatLocked)
+        heat = false;
+}
+
+void G30Controller::commandInner(const std::string &cmd)
+{
     char c = cmd[0];
+    // ausdrückliche Befehle heben die Heizsperre nach K0/H auf
+    if (c == 'N' || c == 'c' || c == 'T' || c == 'I' || c == 'R' || (c == 'K' && toInt(cmd.substr(1)) == 1) || (c == 'H' && !heat))
+        heatLocked = false;
     std::string rest = cmd.substr(1);
     auto f = fields(rest);
 
@@ -664,6 +825,7 @@ void G30Controller::command(const std::string &cmd)
     case 'R':
         receivingRecipe = true;
         recipeIdleS = 0;
+        recipeTotalS = 0; // Höchstdauer des ganzen Uploads (sonst hielte jede Zeile ihn offen)
         recipeLines = {cmd};
         recipeMashSteps = std::clamp(toInt(field(fields(rest), 1)), 0, 99);
         break;
@@ -679,6 +841,7 @@ void G30Controller::command(const std::string &cmd)
             timer.paused = !timer.paused;
         break;
     case 'C':
+        cancelDelayedStart(); // früher blieb der verzögerte Start scharf und ein späterer Timer heizte
         cancelTimer();
         break;
     case 'S':
@@ -691,16 +854,28 @@ void G30Controller::command(const std::string &cmd)
     case 'W':
     {
         int m = std::clamp(toInt(field(f, 0)), 1, 9999);
-        int s = std::max(0, toInt(field(f, 1)));
+        int s = std::clamp(toInt(field(f, 1)), 0, 59); // früher unbegrenzt: Ganzzahlüberlauf
         setTimerJump(m, (float)std::max(1, 60 * (m - 1) + s));
         manualTimerAlarmed = false;
         break;
     }
     case 'H':
         heat = !heat;
+        if (!heat)
+        {
+            cancelDelayedStart();
+            stageRamp = false;
+            heatLocked = autoModeOn;
+        }
         break;
     case 'K':
         heat = toInt(rest) == 1;
+        if (!heat)
+        {
+            cancelDelayedStart(); // "Heizung aus" gilt auch für einen geplanten Heizstart
+            stageRamp = false;
+            heatLocked = autoModeOn; // Rezept-Session: nächster Stufenwechsel heizt nicht von selbst
+        }
         break;
     case 'P':
         pump = !pump;
@@ -720,12 +895,12 @@ void G30Controller::command(const std::string &cmd)
     case 'J':
     {
         int v = toInt(field(f, 0));
-        if (v > 0 && currentPlan)
+        if (v > 0 && v <= 999 && currentPlan)
             currentPlan->boilTime = v;
         break;
     }
     case '$':
-        setPoint = std::clamp(toNum(field(f, 0), setPoint), 0.0f, 120.0f);
+        setPoint = std::clamp(toNum(field(f, 0), setPoint), 0.0f, kMaxRecipeTempC);
         break;
     case 'U':
     case 'D':
@@ -734,7 +909,7 @@ void G30Controller::command(const std::string &cmd)
         if (manualPowerMode) // ANNAHME: im Leistungsmodus ändern +/- die Leistung
             manualPowerPct = (uint8_t)std::clamp((int)manualPowerPct + 10 * dir, 0, 100);
         else
-            setPoint = std::clamp(setPoint + dir, 0.0f, 120.0f);
+            setPoint = std::clamp(setPoint + dir, 0.0f, kMaxRecipeTempC);
         break;
     }
     case 'A':
@@ -752,8 +927,8 @@ void G30Controller::command(const std::string &cmd)
         int i = toInt(field(f, 0)) - 1;
         if (currentPlan && i >= 0 && i < nMash())
         {
-            currentPlan->mashTimes[i] = toInt(field(f, 1), currentPlan->mashTimes[i]);
-            currentPlan->mashTemps[i] = toNum(field(f, 2), currentPlan->mashTemps[i]);
+            currentPlan->mashTimes[i] = std::clamp(toInt(field(f, 1), currentPlan->mashTimes[i]), 0, 999);
+            currentPlan->mashTemps[i] = std::clamp(toNum(field(f, 2), currentPlan->mashTemps[i]), 0.0f, kMaxRecipeTempC);
             if (stage == i + 1 && !stageRamp)
                 setPoint = currentPlan->mashTemps[i];
         }
@@ -773,8 +948,8 @@ void G30Controller::command(const std::string &cmd)
     case 'B':
     {
         // Verzögerter Heizstart (manuell): B{min},{sek},
-        int m = std::max(0, toInt(field(f, 0), 1));
-        int s = std::max(0, toInt(field(f, 1)));
+        int m = std::clamp(toInt(field(f, 0), 1), 0, kMaxDelayMinutes); // früher unbegrenzt: Überlauf -> sofort heizen
+        int s = std::clamp(toInt(field(f, 1)), 0, 59);
         float secs = s > 0 ? (float)std::max(1, 60 * std::max(0, m - 1) + s) : 60.0f * std::max(1, m);
         delayedHeatMode = true;
         heat = false;
@@ -804,9 +979,13 @@ void G30Controller::skipToStage(int st, bool canEdit, int mins, int secs, bool s
     if (!currentPlan)
         return;
     int n = nMash();
+    if (st < 0 || st > n + 3)
+        return; // unbekannte Stufe: früher blieb der Auto-Modus mit altem Heizzustand stehen
+    mins = std::clamp(mins, 0, 999);
+    secs = std::clamp(secs, 0, 59);
     cancelTimer();
     autoModeOn = true;
-    stage = std::max(0, st);
+    stage = st;
     interactionCode = 0;
     interactionMode = false;
     delayedHeatMode = stageRamp = pump = false;
@@ -821,7 +1000,12 @@ void G30Controller::skipToStage(int st, bool canEdit, int mins, int secs, bool s
         else if (s == n + 3)
             currentPlan->hopStandTime = mins;
     }
-    if (s > 0 && s <= n)
+    if (s == 0)
+    {
+        heat = false; // vor dem Einmaischen (Wasser einfüllen): Kessel evtl. leer
+        setPoint = mashTempAt(1);
+    }
+    else if (s > 0 && s <= n)
     {
         setPoint = mashTempAt(s);
         if (s != 1)
@@ -869,14 +1053,23 @@ void G30Controller::skipToInteraction(int code)
         return;
     int n = nMash();
     float first = currentPlan->mashTemps.empty() ? 0 : currentPlan->mashTemps[0];
+    if (code < 1 || code > 7)
+        return;
+    // Ein laufender Timer gehört zur alten Stufe: früher lief er weiter und startete nach seinem
+    // Ablauf die nächste Stufe (z. B. Kochen), obwohl die Interaktion noch offen war.
+    cancelTimer();
+    stageRamp = false;
+    delayedHeatMode = false;
     switch (code)
     {
     case 1:
+        // Wasser einfüllen: Kessel kann leer sein (Ablassen/Neubefüllen) -> Heizung und Pumpe aus
         stage = 0;
         setPoint = first;
+        heat = pump = false;
         break;
     case 2:
-        stage = std::max(1, stage);
+        stage = 1;
         setPoint = first;
         heat = true;
         break;

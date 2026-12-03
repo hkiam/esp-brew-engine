@@ -90,6 +90,7 @@ struct ExternalControl
     bool pump = false;                       // Pumpe/Rührwerk
     bool session = false;                    // externe Rezept-Session aktiv
     float boilTempC = 100;                   // Siedepunkt laut App (Befehl 'E')
+    bool delayedStart = false;               // App hat einen verzögerten Heizstart geplant
 
     bool operator==(const ExternalControl &o) const = default;
 };
@@ -106,9 +107,18 @@ private:
     };
     bool loopAlive(uint32_t generation) const { return this->run && this->controlRun && this->controlGeneration == generation; }
     void startControlTasks(bool withSchedule);
-    void stopUnlocked(bool latchExternal = true); // latchExternal: App darf nicht selbst wieder einschalten
+    string hardwareStartCheck(string *code);
+    string sensorChangeWhileRunning(const json &list);
+    string scheduleStartCheck(MashSchedule *schedule, int startStep, string *code);
+    // latchExternal: App darf nicht selbst wieder einschalten; keepRunState: Lauf bleibt fortsetzbar
+    void stopUnlocked(bool latchExternal = true, bool keepRunState = false);
     // Schutzabschaltung: stoppt, setzt Störung (muss quittiert werden), Rührwerk aus, Alarm
-    void safetyStop(const string &code, const string &message, const char *status = "Fault");
+    // keepRun: der Lauf bleibt nach Behebung/Quittung fortsetzbar (Fehler, die nicht gegen ein
+    // Weiterbrauen sprechen: Task-Ausnahme, Haltegrenze, Fühler-/Heizerfehler)
+    void safetyStop(const string &code, const string &message, const char *status = "Fault", bool keepRun = false);
+    void idleHeatingFault(float tempC);
+    // ungefangene Ausnahme in einem Task: Heizung aus, Schutzabschaltung (statt Neustart)
+    void taskException(const char *task, const char *what, uint32_t generation, bool checkGeneration); // Heizen ohne Programm: Ausgänge hochohmig, Polarität neu bestätigen
     void allHeatersOff();
     bool temperatureValid();
     void shiftRunningTimes(std::chrono::seconds delta);
@@ -141,6 +151,7 @@ private:
     void readSystemSettings();
     void readSettings();
     void saveMashSchedules();
+    void convertTemperatureScale(TemperatureScale to); // Pläne/Sollwerte beim Wechsel °C/°F umrechnen
     void setMashSchedule(const json &jSchedule, bool persist);
     void savePIDSettings();
     string saveSystemSettingsJson(json config); // Kopie: fehlende Felder werden per operator[] als null gelesen; liefert Fehlertext
@@ -160,7 +171,7 @@ private:
     void stopStir();
     string bootIntoRecovery();
 
-    string processCommand(const string &payLoad, const string &pin = "");
+    string processCommand(const string &payLoad, const string &pin = "", const string &client = "");
 
     httpd_handle_t startWebserver(void);
     void stopWebserver(httpd_handle_t server);
@@ -223,6 +234,9 @@ private:
     // Siedepunkt - 1 K als erreicht; danach heizt eine feste Kochleistung statt des PID
     // (der PID köchelt am Siedepunkt nur, weil die Temperatur dort nicht weiter steigt).
     float boilTemperatureC = 100;   // einstellbar (Höhenlage)
+    float detectedBoilC = NAN;      // erkannter tatsächlicher Siedepunkt (Stagnation), NAN = keiner
+    BoilControl boilControl;        // Kochzeit/Verriegelung; übersteht kurze Neustarts der Regelung (App K0/K1)
+    int64_t boilTrackedUs = INT64_MIN / 2; // letzte Kochzeit-Fortschreibung
     uint8_t boilPowerPercent = 100; // feste Leistung beim Kochen
     float activeBoilTempC();        // App-Siedepunkt, wenn die App regelt, sonst Einstellung
     float boilPointDisplay();       // Siedepunkt in der Anzeigeeinheit
@@ -230,6 +244,10 @@ private:
 
     // Ablauf
     bool paused = false;            // Plan angehalten (Temperatur wird weiter gehalten)
+    // Uhrenabgleich des Ablaufs (für saveRunState: Uhrsprung, den der Ablauf noch nicht verschoben hat)
+    bool ctlClockValid = false;
+    std::chrono::system_clock::time_point ctlLastSystem;
+    std::chrono::steady_clock::time_point ctlLastSteady;
     string faultMessage;            // letzte Schutzabschaltung
     string faultCode;               // OVERTEMP, NO_RISE, ...
     bool faultAcked = true;         // Start erst nach Quittung (AckFault, Taster)
@@ -249,7 +267,8 @@ private:
         time_t since;
     };
     std::optional<AwaitConfirm> awaitingConfirm;
-    bool runScheduleSaved = false; // Plan des Laufs liegt unter "runSched" im NVS
+    bool runScheduleSaved = false;
+    bool stepSkipped = false; // skipStep -> controlTick setzt den Boost-Zustand zurück // Plan des Laufs liegt unter "runSched" im NVS
     std::atomic<bool> buzzerBusy{false};
     bool mashInConfirmed = false; // Einmaischen der aktuellen Rast bestätigt (für das Fortsetzen)
     bool confirm(std::optional<uint32_t> seq);
@@ -258,7 +277,9 @@ private:
     std::unique_ptr<MashSchedule> runningSchedule; // Kopie des laufenden Plans (Bearbeiten während des Laufs ist sicher)
     json resumeInfo;                               // null = nichts fortzusetzen
     int64_t lastRunSaveUs = 0;
-    void saveRunState(bool force = false);
+    bool runSavePending = false;
+    int64_t extDisconnectNotifyUs = INT64_MIN / 2; // letzter Hinweis "App getrennt" // erzwungenes Speichern wegen Uhrsprung verschoben
+    void saveRunState(bool force = false, bool stopping = false); // stopping: beim Anhalten (controlRun schon false)
     void clearRunState();
     void readRunState();
     bool resumeRun(string *error, string *code);
@@ -267,8 +288,19 @@ private:
     // Zugriffsschutz
     string apiPin;
     bool acceptDefaultApPassword = false;
-    int pinFailures = 0;
-    int64_t pinLockedUntilUs = 0;
+    struct PinGuard
+    {
+        string client;
+        int failures;
+        int lockouts;
+        int64_t lockedUntilUs;
+        int64_t lastOkUs; // letzte richtige PIN (bekannter Client, von der globalen Sperre ausgenommen)
+    };
+    std::deque<PinGuard> pinGuards; // PIN-Fehlversuche je Client (unter apiMutex)
+    // globale Bremse gegen Durchprobieren mit wechselnden Absenderadressen (unter apiMutex)
+    int64_t pinFailWindowStartUs = 0;
+    int pinFailCount = 0;
+    int64_t pinGlobalLockedUntilUs = 0;
     std::deque<std::pair<string, string>> requestCache; // requestId -> Antwort
     std::mutex apiMutex;                                 // PIN-Zähler, requestCache
 
@@ -327,6 +359,9 @@ private:
     bool extOwnsRun = false;                   // laufende Regelung wurde von der App gestartet
     bool extBlocked = false;                   // nach lokalem Stop: Heizen der App ignorieren bis "Heizung aus"
     std::atomic<bool> extStopRequest{false};  // G30-Kern soll Heizung aus melden
+    std::atomic<bool> extAbortRequest{false}; // lokaler Stopp: G30-Session beenden (Timer, verzögerter Start)
+    bool extLastPhaseBoil = false;             // letzte Phase eines App-Laufs (Laufzeitgrenze je Phase)
+    int64_t extHeatOffUs = INT64_MIN / 2;      // App hat zuletzt die Heizung ausgeschaltet
     bool extHeatRefusedLogged = false;        // abgewiesenen Heizwunsch nur einmal protokollieren
 
     // execution
@@ -401,7 +436,9 @@ public:
 
     // Schnittstelle für externe Steuerung (Grainfather-BLE). Threadsicher.
     void SetExternalControl(const ExternalControl &control);
-    bool ConsumeExternalStopRequest(); // true einmalig nach einem lokalen Stop während App-Heizen
+    bool ConsumeExternalStopRequest();
+    bool ConsumeExternalAbortRequest(); // lokaler Stopp: App-Session im G30-Kern beenden
+    void ExternalConnectionChanged(int connections); // App verbunden/getrennt (Protokoll) // true einmalig nach einem lokalen Stop während App-Heizen
     float GetTemperatureC(); // NaN, wenn kein gültiger Messwert vorliegt
     int GetOutputPercent();
     void Beep(uint8_t count = 1);

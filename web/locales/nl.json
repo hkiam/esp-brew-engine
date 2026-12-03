@@ -161,7 +161,7 @@
     "block_fault": "Start geblokkeerd: veiligheidsuitschakeling niet bevestigd ({reason})",
     "block_resume": "Start geblokkeerd: een onderbroken run moet eerst worden hervat of verworpen",
     "block_settings": "Instellingen van de besturing worden geladen …",
-    "clearing": "Wordt opgeheven …",
+    "clearing": "Wordt opgeheven … (tik = ongedaan maken)",
     "config_fault_title": "Configuratiefout – verwarming geblokkeerd",
     "config_fault_link": "Naar systeeminstellingen",
     "confirm": "Bevestigen",
@@ -213,7 +213,14 @@
     "warn_default_ap": "Waarschuwing: het access point gebruikt het openbaar bekende standaardwachtwoord.",
     "status_config": "Configuratiefout",
     "status_confirm": "Wacht",
-    "status_resumable": "Onderbroken"
+    "status_resumable": "Onderbroken",
+    "state_changed_retry": "De status is inmiddels veranderd – controleer en tik opnieuw.",
+    "clear_undone": "Opheffen ongedaan gemaakt",
+    "clear_cancelled_leave": "Pagina verlaten: opheffen van de overschrijving geannuleerd",
+    "draft_closed_step_changed": "De stap is gewisseld – je niet toegepaste invoer is verworpen. Voer deze opnieuw in voor de nieuwe stap.",
+    "app_session_title": "Grainfather-app actief",
+    "app_delayed_start": "De app heeft een vertraagde verwarmingsstart gepland. Die blijft ook zonder verbonden app gepland; \"Stop\" annuleert hem.",
+    "app_session_idle": "Er is een app-sessie actief, de verwarming is uit. \"Stop\" beëindigt de sessie."
   },
   "links": {
     "control": "Controle",
@@ -291,7 +298,8 @@
     "max_run_hours": "Maximale looptijd zonder schema (handmatig/app)",
     "max_run_hours_hint": "Een handmatige of door de Grainfather-app gestuurde run zonder schema wordt na deze tijd met een veiligheidsuitschakeling beëindigd. Bereik 1–24 h, standaard 6 h.",
     "max_overtime_minutes": "Maximale overtijd van een rust",
-    "max_overtime_minutes_hint": "Heeft een rust zo lang na de geplande tijd haar temperatuur nog niet bereikt (overtijd), dan volgt de veiligheidsuitschakeling – bijv. bij defecte verwarming of verkeerd geplaatste sensor. Bereik 10–600 min, standaard 90 min."
+    "max_overtime_minutes_hint": "Heeft een rust zo lang na de geplande tijd haar temperatuur nog niet bereikt (overtijd), dan volgt de veiligheidsuitschakeling – bijv. bij defecte verwarming of verkeerd geplaatste sensor. Bereik 10–600 min, standaard 90 min.",
+    "locked_while_running": "Tijdens een lopend programma zijn kooktemperatuur, maximale kooktijd, maximale looptijd en maximale overtijd geblokkeerd. De overige waarden kunnen worden opgeslagen."
   },
   "heaterSettings": {
     "name": "Naam",
@@ -395,7 +403,12 @@
     "calib_point1": "IJswater",
     "calib_point2": "Kokend water",
     "calib_apply_hint": "„Toepassen” zet de waarden bij de sensor en slaat de sensorinstellingen direct op (inclusief andere niet-opgeslagen wijzigingen in de lijst).",
-    "calib_apply": "Toepassen"
+    "calib_apply": "Toepassen",
+    "running_hint": "Er loopt een programma: sensorzoeken en kalibratie zijn geblokkeerd. Opslaan is mogelijk na bevestiging, bijv. om een uitgevallen regelsensor uit te schakelen.",
+    "save_running_title": "Opslaan tijdens het programma?",
+    "save_running_text": "Er loopt een programma. Sensorinstellingen werken direct op de regeling (meetwaarde, correctie, regelsensor). Alleen opslaan als dat de bedoeling is – bijv. om een uitgevallen regelsensor uit te schakelen. Er moet minstens één werkende sensor voor de regeling geselecteerd blijven.",
+    "save_running_action": "Toch opslaan",
+    "calib_locked_running": "Kalibreren is geblokkeerd zolang er een programma loopt."
   },
   "import": {
     "name": "Naam",
@@ -601,7 +614,6 @@
     "notification_missing_step": "De melding „{name}” verwijst naar een rust die niet meer bestaat. Wijs een rust toe of verwijder de melding."
   },
   "systemSettings": {
-    "mash_cant_be_converted": "Mash-schema's worden niet automatisch omgezet, update ze dan handmatig!",
     "onewire_pin": "Onewire-pinnr",
     "onewire_pin_tooltip": "GPIO-nummer voor de 1-Wire-temperatuursensoren (DS18B20)",
     "display_scl_pin": "Display SCL-pinnr",
@@ -667,10 +679,16 @@
     "pin_remove_confirm_title": "Pincode verwijderen?",
     "pin_remove_confirm_text": "Daarna kan iedereen op de wifi de regeling zonder pincode bedienen. De overige instellingen op deze pagina worden ook opgeslagen.",
     "polarity_title": "Uitgangen geblokkeerd",
-    "polarity_text": "Uitgangen zijn geblokkeerd totdat de polariteit (uitgangen inverteren) gecontroleerd en eenmaal opgeslagen is. Tot dan blijven verwarming en pomp uit en wordt een start geweigerd.",
-    "polarity_howto": "Zo controleert u het: bekijk het apparaat in rust (geen programma actief). Bij een SSR moet de stuur-led uit zijn, bij een relaismodule mag het relais niet aangetrokken zijn. Brandt de led of is het relais aangetrokken, schakel dan „Uitgangen inverteren” om. Daarna opslaan, herstarten en opnieuw controleren.",
-    "polarity_field_hint": "Polariteit nog niet bevestigd: instelling controleren en opslaan, anders blijven de uitgangen geblokkeerd.",
-    "no_buzzer_hint": "Geen hardware-zoemer geconfigureerd (pin 0): meldingen en alarmen piepen alleen in een geopende browser."
+    "polarity_text": "Uitgangen zijn geblokkeerd totdat de polariteit (uitgangen inverteren) gecontroleerd en uitdrukkelijk bevestigd is. Tot dan blijven verwarming en pomp uit en wordt een start geweigerd.",
+    "polarity_howto": "Zo controleert u het: bekijk het apparaat in rust (geen programma actief). Bij een SSR moet de stuur-led uit zijn, bij een relaismodule mag het relais niet aangetrokken zijn. Brandt de led of is het relais aangetrokken, schakel dan „Uitgangen inverteren” om. Vink daarna de bevestiging aan, sla op, herstart en controleer opnieuw.",
+    "polarity_field_hint": "Polariteit nog niet bevestigd: instelling controleren, bevestiging aanvinken en opslaan, anders blijven de uitgangen geblokkeerd.",
+    "no_buzzer_hint": "Geen hardware-zoemer geconfigureerd (pin 0): meldingen en alarmen piepen alleen in een geopende browser.",
+    "polarity_confirm_title": "Uitgangspolariteit bevestigen",
+    "polarity_confirm_warning": "Een verkeerde polariteit schakelt de verwarming in rust PERMANENT IN (brand- en verbrandingsgevaar). Alleen bevestigen als je op het apparaat hebt gecontroleerd dat in rust de SSR-led uit is resp. het relais afgevallen is. Zonder vinkje wordt „Uitgangen inverteren” niet opgeslagen.",
+    "polarity_changed_warning": "„Uitgangen inverteren” is gewijzigd. Opslaan kan alleen met bevestiging; na de herstart opnieuw controleren.",
+    "polarity_confirm_check": "Ik heb de uitgangspolariteit gecontroleerd",
+    "polarity_confirm_required": "„Uitgangen inverteren” is gewijzigd: controleer de uitgangspolariteit en vink de bevestiging aan.",
+    "scale_change_converts": "Bij opslaan rekent de besturing alle opgeslagen maischschema's om naar de nieuwe eenheid. De handmatige doelwaarde en het temperatuurverloop worden gewist. Controleer de schema's daarna even."
   },
   "refractometer": {
     "original_gravity": "Oorspronkelijke zwaartekracht",
@@ -706,7 +724,16 @@
     "UNCERTAIN": "Resultaat onduidelijk – status wordt gecontroleerd",
     "TIMEOUT": "Geen antwoord van de besturing",
     "NETWORK": "Geen verbinding met de besturing",
-    "HTTP": "Fout van de besturing"
+    "HTTP": "Fout van de besturing",
+    "BUSY": "Er loopt nog een ander commando – even wachten",
+    "BAD_RESPONSE": "Ongeldig antwoord van de besturing",
+    "PUMP_CONFLICT": "Conflict: een stap schakelt de pomp uit, maar verwarmen vereist de pomp",
+    "NO_HEATER": "Geen verwarming ingeschakeld voor deze modus (of verwarmen vereist de pomp, maar er is geen pomp-pin ingesteld)",
+    "TOO_DEEP": "Verzoek te diep genest",
+    "LIMIT": "Limiet bereikt",
+    "HOLD_LIMIT": "Programma te lang aangehouden (pauze/bevestiging) – verwarming uitgeschakeld, de run kan worden hervat",
+    "IDLE_HEATING": "Temperatuur stijgt terwijl er geen programma loopt – uitgangen uitgeschakeld, polariteit opnieuw bevestigen",
+    "LOW_MEMORY": "Momenteel te weinig vrij geheugen – probeer het zo opnieuw"
   },
   "fault": {
     "title": "Veiligheidsuitschakeling",
@@ -727,7 +754,12 @@
       "MAX_RUN_TIME": "Maximale looptijd zonder schema overschreden. De verwarming is uitgeschakeld.",
       "MAX_OVERTIME": "De rust heeft haar doeltemperatuur te lang niet bereikt (maximale overtijd). Controleer vermogen, voeler en vulling.",
       "TASK_START": "De regeling kon niet worden gestart (geheugen vol). Start het apparaat opnieuw.",
-      "OTHER": "De besturing heeft de verwarming om veiligheidsredenen uitgeschakeld."
+      "OTHER": "De besturing heeft de verwarming om veiligheidsredenen uitgeschakeld.",
+      "IDLE_HEATING": "De temperatuur stijgt terwijl er geen programma loopt. De verwarmingsuitgang blijft hangen of de uitgangspolariteit is verkeerd. De uitgangen zijn uitgeschakeld; de polariteit moet in de systeeminstellingen opnieuw bevestigd worden. Ketel van het net halen en controleren!",
+      "HOLD_LIMIT": "Het programma was zeer lang aangehouden (pauze of wachtende bevestiging, minstens 4 uur of de maximale looptijd). De verwarming is uitgeschakeld; na bevestigen kan de run worden hervat.",
+      "PUMP_CONFLICT": "Een stap schakelt de pomp uit, maar verwarmen vereist de pomp. Controleer het schema of de instelling „verwarmen alleen met pomp”.",
+      "NO_HEATER": "Voor deze modus is geen verwarming ingeschakeld, of verwarmen vereist de pomp maar er is geen pomp-pin ingesteld.",
+      "TASK_EXCEPTION": "Interne fout in de besturing. De verwarming is uitgeschakeld. Herstart het apparaat; daarna kan de run worden hervat."
     }
   },
   "notify": {
@@ -746,19 +778,24 @@
     "start_next": "„{name}” starten …"
   },
   "resume": {
-    "title": "Run na herstart hervatten?",
+    "title": "Onderbroken run hervatten?",
     "plan": "Schema",
     "step": "Rust",
     "remaining": "Resterend",
     "saved_at": "Onderbroken om",
-    "hint": "De besturing is tijdens een run herstart. De verwarming blijft uit tot je beslist.",
+    "hint": "De run is onderbroken (herstart of veiligheidsuitschakeling). De verwarming blijft uit tot je beslist. Los na een veiligheidsuitschakeling eerst de oorzaak op.",
     "resume": "Hervatten",
     "discard": "Verwerpen",
     "discard_title": "Onderbroken run verwerpen?",
     "discard_text": "De opgeslagen stand wordt verwijderd en kan niet meer worden hervat.",
     "discard_action": "Verwerpen",
     "resumed": "Run wordt hervat",
-    "discarded": "Onderbroken run verworpen"
+    "discarded": "Onderbroken run verworpen",
+    "after_heatup": "Stap begint na het opwarmen",
+    "override_target": "Overschreven doelwaarde",
+    "paused_label": "Gepauzeerd",
+    "paused_yes": "Ja – blijft gepauzeerd na hervatten",
+    "paused_no": "Nee"
   },
   "reset": {
     "title": "Onverwachte herstart",

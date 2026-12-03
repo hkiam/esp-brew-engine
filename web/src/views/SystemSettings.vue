@@ -2,13 +2,15 @@
 import NumberField from "@/components/NumberField.vue";
 import { apiErrorText } from "@/helpers/apiErrors";
 import WebConn, { clearStoredPin, storePin } from "@/helpers/webConn";
+import { useAppStore } from "@/store/app";
 import { useLiveStore } from "@/store/live";
 import { ISystemSettings } from "@/interfaces/ISystemSettings";
 import { mdiEye, mdiEyeOutline } from "@mdi/js";
-import { computed, inject, onMounted, ref } from "vue";
+import { computed, inject, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 const { t, te } = useI18n({ useScope: "global" });
 const live = useLiveStore();
+const appStore = useAppStore();
 
 const webConn = inject<WebConn>("webConn");
 
@@ -48,6 +50,19 @@ const recoveryAvailable = ref<boolean | null>(null);
 // nur lesen; null = ältere Firmware ohne diese Angabe
 const apiPinSet = ref<boolean | null>(null);
 const outputPolarityConfirmed = ref<boolean | null>(null);
+
+/*
+ * Ausgangspolarität: die Firmware übernimmt invertOutputs NUR zusammen mit
+ * "confirmOutputPolarity": true. Beides wird ausschließlich gesendet, wenn der Nutzer die Polarität
+ * hier ausdrücklich bestätigt (Haken). Pflicht ist der Haken, wenn die Polarität noch unbestätigt
+ * ist oder "Ausgänge invertieren" geändert wurde; ohne Haken wird invertOutputs nicht gesendet.
+ */
+const loadedInvertOutputs = ref<boolean>(false);
+const polarityChecked = ref<boolean>(false);
+const invertChanged = computed(() => systemSettings.value.invertOutputs !== loadedInvertOutputs.value);
+const polarityNeedsConfirm = computed(() => outputPolarityConfirmed.value === false || invertChanged.value);
+// geladene Temperaturskala (Wechsel rechnet Pläne um und löscht Verlauf/Sollwert)
+const loadedScale = ref<number>(0);
 
 // is same as enum TemperatureScale, but this wel never change, converting enum to options would be wastefull
 const temperatureScales = computed(() => [
@@ -166,6 +181,9 @@ const getData = async () => {
       next[k] = num(d[k]);
     });
     systemSettings.value = next;
+    loadedInvertOutputs.value = next.invertOutputs;
+    loadedScale.value = next.temperatureScale;
+    polarityChecked.value = false;
     newPin.value = "";
     newPinConfirm.value = "";
     loaded.value = true;
@@ -206,13 +224,27 @@ const save = async (pinOverride?: string) => {
     apiPin = newPin.value;
   }
 
-  // nur-lesen-Felder nicht zurücksenden, unbekannte Felder unverändert lassen
-  const { recoveryAvailable: _r, apiPinSet: _p, outputPolarityConfirmed: _o, ...rest } = loadedRaw.value;
+  // Polarität geändert, aber nicht ausdrücklich bestätigt: nicht speichern (sonst ginge die
+  // Änderung stillschweigend verloren, weil invertOutputs ohne Bestätigung nicht gesendet wird)
+  if (invertChanged.value && !polarityChecked.value) {
+    showError(t("general.save_failed"), t("systemSettings.polarity_confirm_required"));
+    return;
+  }
+
+  // nur-lesen-Felder nicht zurücksenden, unbekannte Felder unverändert lassen;
+  // invertOutputs/confirmOutputPolarity nur bei ausdrücklicher Bestätigung (siehe oben)
+  const { recoveryAvailable: _r, apiPinSet: _p, outputPolarityConfirmed: _o, invertOutputs: _rawInvert, confirmOutputPolarity: _rawConfirm, ...rest } = loadedRaw.value;
+  const { invertOutputs: formInvert, ...formRest } = s;
   const data: Record<string, unknown> = {
     ...rest,
-    ...s,
+    ...formRest,
     apiPin,
   };
+  if (polarityChecked.value) {
+    data.invertOutputs = formInvert;
+    data.confirmOutputPolarity = true;
+  }
+  const scaleChangedNow = s.temperatureScale !== loadedScale.value;
   // acceptDefaultApPassword nur so mitsenden, wie geladen
   if (typeof loadedRaw.value.acceptDefaultApPassword === "boolean") {
     data.acceptDefaultApPassword = loadedRaw.value.acceptDefaultApPassword;
@@ -236,6 +268,13 @@ const save = async (pinOverride?: string) => {
     }
 
     notifySuccess(t("settingsPage.saved_restart"));
+    // Skala gewechselt: die Engine hat Pläne umgerechnet und den Verlauf gelöscht -> neu laden
+    if (scaleChangedNow) {
+      live.resetLog();
+      appStore.getSystemSettings();
+      appStore.getMashSchedules();
+      alert.value = "";
+    }
     // apiPinSet und outputPolarityConfirmed neu lesen
     await getData();
   } finally {
@@ -304,10 +343,18 @@ const onAppHeatToggle = (value: boolean | null) => {
   }
 };
 
-const scaleChanged = () => {
-  alertType.value = "info";
-  alert.value = t("systemSettings.mash_cant_be_converted");
-};
+watch(
+  () => systemSettings.value.temperatureScale,
+  () => scaleChanged(),
+);
+function scaleChanged() {
+  if (systemSettings.value.temperatureScale === loadedScale.value) {
+    alert.value = "";
+    return;
+  }
+  alertType.value = "warning";
+  alert.value = t("systemSettings.scale_change_converts");
+}
 </script>
 
 <template>
@@ -360,6 +407,12 @@ const scaleChanged = () => {
           <v-checkbox v-model="systemSettings.invertOutputs" :label='t("systemSettings.invert")' :hint='t("systemSettings.invert_tooltip")' persistent-hint />
           <v-alert v-if="outputPolarityConfirmed === false" type="warning" variant="tonal" density="compact" class="mt-2">
             {{ t("systemSettings.polarity_field_hint") }}
+          </v-alert>
+          <!-- ausdrückliche Bestätigung: nur damit werden invertOutputs und confirmOutputPolarity gesendet -->
+          <v-alert v-if="polarityNeedsConfirm" type="error" variant="tonal" class="mt-2" :title="t('systemSettings.polarity_confirm_title')">
+            <p>{{ t("systemSettings.polarity_confirm_warning") }}</p>
+            <p v-if="invertChanged" class="mt-2 font-weight-bold">{{ t("systemSettings.polarity_changed_warning") }}</p>
+            <v-checkbox v-model="polarityChecked" color="error" class="mt-2" :label='t("systemSettings.polarity_confirm_check")' hide-details />
           </v-alert>
         </v-col>
       </v-row>
@@ -471,7 +524,7 @@ const scaleChanged = () => {
       <v-row>
         <v-col cols="12" md="4">
           <v-select :label='t("systemSettings.temperature_scale")' v-model="systemSettings.temperatureScale"
-            :items="temperatureScales" @update:model-value="scaleChanged" />
+            :items="temperatureScales" />
         </v-col>
       </v-row>
 

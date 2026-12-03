@@ -161,7 +161,7 @@
     "block_fault": "Start gesperrt: Schutzabschaltung nicht quittiert ({reason})",
     "block_resume": "Start gesperrt: ein unterbrochener Lauf muss erst fortgesetzt oder verworfen werden",
     "block_settings": "Einstellungen der Steuerung werden geladen …",
-    "clearing": "Wird aufgehoben …",
+    "clearing": "Wird aufgehoben … (tippen = rückgängig)",
     "config_fault_title": "Konfigurationsfehler – Heizung gesperrt",
     "config_fault_link": "Zu den Systemeinstellungen",
     "confirm": "Bestätigen",
@@ -213,7 +213,14 @@
     "warn_default_ap": "Warnung: der Access Point nutzt das öffentlich bekannte Standardpasswort.",
     "status_config": "Konfigurationsfehler",
     "status_confirm": "Wartet",
-    "status_resumable": "Unterbrochen"
+    "status_resumable": "Unterbrochen",
+    "state_changed_retry": "Der Zustand hat sich inzwischen geändert – bitte erneut prüfen und tippen.",
+    "clear_undone": "Aufheben rückgängig gemacht",
+    "clear_cancelled_leave": "Seite verlassen: Aufheben der Übersteuerung abgebrochen",
+    "draft_closed_step_changed": "Die Rast hat gewechselt – deine nicht übernommene Eingabe wurde verworfen. Bitte für die neue Rast neu eingeben.",
+    "app_session_title": "Grainfather-App aktiv",
+    "app_delayed_start": "Die App hat einen verzögerten Heizstart geplant. Er läuft auch ohne verbundene App weiter; „Stop“ bricht ihn ab.",
+    "app_session_idle": "Eine App-Session ist aktiv, die Heizung ist aus. „Stop“ beendet die Session."
   },
   "links": {
     "control": "Steuerung",
@@ -291,7 +298,8 @@
     "max_run_hours": "Maximale Laufzeit ohne Plan (manuell/App)",
     "max_run_hours_hint": "Ein manueller oder von der Grainfather-App gesteuerter Lauf ohne Plan wird nach dieser Zeit mit einer Schutzabschaltung beendet. Bereich 1–24 h, Standard 6 h.",
     "max_overtime_minutes": "Maximale Überzeit einer Rast",
-    "max_overtime_minutes_hint": "Erreicht eine Rast ihre Temperatur so lange nach der geplanten Zeit noch nicht (Überzeit), folgt die Schutzabschaltung – z. B. bei defekter Heizung oder falsch platziertem Fühler. Bereich 10–600 min, Standard 90 min."
+    "max_overtime_minutes_hint": "Erreicht eine Rast ihre Temperatur so lange nach der geplanten Zeit noch nicht (Überzeit), folgt die Schutzabschaltung – z. B. bei defekter Heizung oder falsch platziertem Fühler. Bereich 10–600 min, Standard 90 min.",
+    "locked_while_running": "Während ein Programm läuft, sind Kochtemperatur, maximale Kochdauer, maximale Laufzeit und maximale Überzeit gesperrt. Die übrigen Werte können gespeichert werden."
   },
   "heaterSettings": {
     "name": "Name",
@@ -395,7 +403,12 @@
     "calib_point1": "Eiswasser",
     "calib_point2": "Kochendes Wasser",
     "calib_apply_hint": "„Übernehmen“ trägt die Werte beim Fühler ein und speichert die Fühlereinstellungen sofort (einschließlich anderer ungespeicherter Änderungen in der Liste).",
-    "calib_apply": "Übernehmen"
+    "calib_apply": "Übernehmen",
+    "running_hint": "Ein Programm läuft: Fühlersuche und Kalibrierung sind gesperrt. Speichern ist mit Rückfrage möglich, z. B. um einen ausgefallenen Regelfühler abzuwählen.",
+    "save_running_title": "Während des Laufs speichern?",
+    "save_running_text": "Ein Programm läuft. Die Fühlereinstellungen wirken sofort auf die Regelung (Messwert, Korrektur, Regelfühler). Nur speichern, wenn das gewollt ist – z. B. um einen ausgefallenen Regelfühler abzuwählen. Mindestens ein funktionierender Fühler muss für die Regelung ausgewählt bleiben.",
+    "save_running_action": "Trotzdem speichern",
+    "calib_locked_running": "Kalibrieren ist gesperrt, solange ein Programm läuft."
   },
   "import": {
     "name": "Name",
@@ -601,7 +614,6 @@
     "notification_missing_step": "Der Hinweis „{name}“ bezieht sich auf eine Rast, die es nicht mehr gibt. Bitte eine Rast zuordnen oder den Hinweis löschen."
   },
   "systemSettings": {
-    "mash_cant_be_converted": "Maischpläne werden nicht automatisch konvertiert, bitte manuell aktualisieren!",
     "onewire_pin": "Onewire Pin Nr",
     "onewire_pin_tooltip": "GPIO-Nummer für die 1-Wire-Temperatursensoren (DS18B20)",
     "display_scl_pin": "Display SCL Pin Nr",
@@ -667,10 +679,16 @@
     "pin_remove_confirm_title": "PIN entfernen?",
     "pin_remove_confirm_text": "Danach kann jeder im WLAN die Steuerung ohne PIN bedienen. Die übrigen Einstellungen dieser Seite werden dabei ebenfalls gespeichert.",
     "polarity_title": "Ausgänge gesperrt",
-    "polarity_text": "Ausgänge sind gesperrt, bis die Polarität (Ausgänge invertieren) geprüft und einmal gespeichert wurde. Bis dahin bleiben Heizung und Pumpe aus und ein Start wird abgelehnt.",
-    "polarity_howto": "So prüfen: Gerät im Leerlauf (kein Programm aktiv) betrachten. Bei einem SSR muss die Steuer-LED aus sein, bei einem Relaismodul darf das Relais nicht angezogen haben. Leuchtet die LED bzw. hat das Relais angezogen, „Ausgänge invertieren“ umschalten. Dann speichern, neu starten und erneut prüfen.",
-    "polarity_field_hint": "Polarität noch nicht bestätigt: Einstellung prüfen und speichern, sonst bleiben die Ausgänge gesperrt.",
-    "no_buzzer_hint": "Kein Hardware-Summer konfiguriert (Pin 0): Hinweise und Alarme piepen nur im geöffneten Browser."
+    "polarity_text": "Ausgänge sind gesperrt, bis die Polarität (Ausgänge invertieren) geprüft und ausdrücklich bestätigt wurde. Bis dahin bleiben Heizung und Pumpe aus und ein Start wird abgelehnt.",
+    "polarity_howto": "So prüfen: Gerät im Leerlauf (kein Programm aktiv) betrachten. Bei einem SSR muss die Steuer-LED aus sein, bei einem Relaismodul darf das Relais nicht angezogen haben. Leuchtet die LED bzw. hat das Relais angezogen, „Ausgänge invertieren“ umschalten. Dann die Bestätigung ankreuzen, speichern, neu starten und erneut prüfen.",
+    "polarity_field_hint": "Polarität noch nicht bestätigt: Einstellung prüfen, Bestätigung ankreuzen und speichern, sonst bleiben die Ausgänge gesperrt.",
+    "no_buzzer_hint": "Kein Hardware-Summer konfiguriert (Pin 0): Hinweise und Alarme piepen nur im geöffneten Browser.",
+    "polarity_confirm_title": "Ausgangspolarität bestätigen",
+    "polarity_confirm_warning": "Eine falsche Polarität schaltet die Heizung im Leerlauf DAUERHAFT EIN (Brand- und Verbrühungsgefahr). Nur bestätigen, wenn du am Gerät geprüft hast, dass im Leerlauf SSR-LED aus bzw. Relais abgefallen ist. Ohne Haken wird die Einstellung „Ausgänge invertieren“ nicht gespeichert.",
+    "polarity_changed_warning": "„Ausgänge invertieren“ wurde geändert. Speichern ist nur mit Bestätigung möglich; nach dem Neustart erneut prüfen.",
+    "polarity_confirm_check": "Ich habe die Ausgangspolarität geprüft",
+    "polarity_confirm_required": "„Ausgänge invertieren“ wurde geändert: bitte die Ausgangspolarität prüfen und die Bestätigung ankreuzen.",
+    "scale_change_converts": "Beim Speichern rechnet die Steuerung alle gespeicherten Maischpläne in die neue Einheit um. Der manuelle Sollwert und der Temperaturverlauf werden gelöscht. Pläne danach kurz kontrollieren."
   },
   "refractometer": {
     "original_gravity": "Stammwürze",
@@ -706,7 +724,16 @@
     "UNCERTAIN": "Ergebnis unklar – Status wird geprüft",
     "TIMEOUT": "Keine Antwort von der Steuerung",
     "NETWORK": "Keine Verbindung zur Steuerung",
-    "HTTP": "Fehler der Steuerung"
+    "HTTP": "Fehler der Steuerung",
+    "BUSY": "Es läuft noch ein anderer Befehl – bitte kurz warten",
+    "BAD_RESPONSE": "Ungültige Antwort der Steuerung",
+    "PUMP_CONFLICT": "Konflikt: eine Rast schaltet die Pumpe aus, aber Heizen erfordert die Pumpe",
+    "NO_HEATER": "Keine Heizung für diesen Modus aktiviert (oder Heizen erfordert die Pumpe, aber es ist kein Pumpen-Pin eingestellt)",
+    "TOO_DEEP": "Anfrage zu tief verschachtelt",
+    "LIMIT": "Grenze erreicht",
+    "HOLD_LIMIT": "Programm zu lange angehalten (Pause/Bestätigung) – Heizung abgeschaltet, der Lauf kann fortgesetzt werden",
+    "IDLE_HEATING": "Temperatur steigt, obwohl kein Programm läuft – Ausgänge abgeschaltet, Polarität neu bestätigen",
+    "LOW_MEMORY": "Gerade zu wenig Speicher frei – bitte gleich noch einmal versuchen"
   },
   "fault": {
     "title": "Schutzabschaltung",
@@ -727,7 +754,12 @@
       "MAX_RUN_TIME": "Maximale Laufzeit ohne Plan überschritten. Die Heizung wurde abgeschaltet.",
       "MAX_OVERTIME": "Die Rast hat ihre Zieltemperatur zu lange nicht erreicht (maximale Überzeit). Heizleistung, Fühler und Füllmenge prüfen.",
       "TASK_START": "Die Regelung konnte nicht gestartet werden (Speicher voll). Bitte Gerät neu starten.",
-      "OTHER": "Die Steuerung hat die Heizung aus Sicherheitsgründen abgeschaltet."
+      "OTHER": "Die Steuerung hat die Heizung aus Sicherheitsgründen abgeschaltet.",
+      "IDLE_HEATING": "Die Temperatur steigt, obwohl kein Programm läuft. Heizungsausgang klebt oder die Ausgangspolarität ist falsch. Die Ausgänge wurden abgeschaltet; die Polarität muss in den Systemeinstellungen neu bestätigt werden. Kessel vom Netz trennen und prüfen!",
+      "HOLD_LIMIT": "Das Programm war sehr lange angehalten (Pause oder wartende Bestätigung, mindestens 4 h bzw. die maximale Laufzeit). Die Heizung wurde abgeschaltet; nach dem Quittieren kann der Lauf fortgesetzt werden.",
+      "PUMP_CONFLICT": "Eine Rast schaltet die Pumpe aus, das Heizen erfordert aber die Pumpe. Plan bzw. Einstellung „Heizen nur mit Pumpe“ prüfen.",
+      "NO_HEATER": "Für diesen Modus ist keine Heizung aktiviert, oder Heizen erfordert die Pumpe, aber es ist kein Pumpen-Pin eingestellt.",
+      "TASK_EXCEPTION": "Interner Fehler in der Steuerung. Die Heizung wurde abgeschaltet. Gerät neu starten; der Lauf kann danach fortgesetzt werden."
     }
   },
   "notify": {
@@ -746,19 +778,24 @@
     "start_next": "„{name}“ starten …"
   },
   "resume": {
-    "title": "Lauf nach Neustart fortsetzen?",
+    "title": "Unterbrochenen Lauf fortsetzen?",
     "plan": "Plan",
     "step": "Rast",
     "remaining": "Restzeit",
     "saved_at": "Unterbrochen um",
-    "hint": "Die Steuerung wurde während eines Laufs neu gestartet. Die Heizung bleibt aus, bis du entscheidest.",
+    "hint": "Der Lauf wurde unterbrochen (Neustart oder Schutzabschaltung). Die Heizung bleibt aus, bis du entscheidest. Nach einer Schutzabschaltung erst die Ursache beheben.",
     "resume": "Fortsetzen",
     "discard": "Verwerfen",
     "discard_title": "Unterbrochenen Lauf verwerfen?",
     "discard_text": "Der gespeicherte Stand wird gelöscht und kann nicht mehr fortgesetzt werden.",
     "discard_action": "Verwerfen",
     "resumed": "Lauf wird fortgesetzt",
-    "discarded": "Unterbrochener Lauf verworfen"
+    "discarded": "Unterbrochener Lauf verworfen",
+    "after_heatup": "Rast beginnt nach dem Aufheizen",
+    "override_target": "Übersteuerter Sollwert",
+    "paused_label": "Pausiert",
+    "paused_yes": "Ja – bleibt nach dem Fortsetzen pausiert",
+    "paused_no": "Nein"
   },
   "reset": {
     "title": "Unerwarteter Neustart",

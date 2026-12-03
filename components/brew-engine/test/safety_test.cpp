@@ -164,6 +164,98 @@ static void overTemperature()
     CHECK(overTemperatureLimitC(NAN) == 108.0f);
 }
 
+static void idleHeat()
+{
+    std::puts("Leerlauf: stetiger Anstieg = Heizung klebt/Polarität falsch, Einfüllen nicht");
+    const int64_t s = 1000000;
+    {
+        IdleHeatMonitor m; // 3 kW in 20 l: ~2 K/min
+        bool fault = false;
+        float t = 20.0f;
+        int i = 0;
+        for (; i <= 700 && !fault; i++, t += 2.0f / 60.0f)
+            fault = m.check(i * s, t, 108.0f);
+        CHECK(fault && i <= 620);
+    }
+    {
+        IdleHeatMonitor m; // 1 kW in 30 l mit Wärmeverlust: ~0,45 K/min, leicht abflachend
+        bool fault = false;
+        float t = 25.0f;
+        for (int i = 0; i <= 900 && !fault; i++, t += (0.45f - (t - 25.0f) * 0.004f) / 60.0f)
+            fault = m.check(i * s, t + ((i % 5) - 2) * 0.03f, 108.0f);
+        CHECK(fault);
+    }
+    for (float tau : {30.0f, 45.0f, 60.0f, 90.0f, 150.0f})
+    {
+        IdleHeatMonitor m; // Sprung 20 -> 65 °C mit trägem Fühler (Tauchhülse, Bodenfühler)
+        bool fault = false;
+        for (int i = 0; i <= 2400; i++)
+        {
+            float t = i < 60 ? 20.0f : 65.0f - 45.0f * std::exp(-(i - 60) / tau);
+            fault = fault || m.check(i * s, t, 108.0f);
+        }
+        CHECK(!fault);
+    }
+    {
+        IdleHeatMonitor m; // 15 l mit 70 °C langsam (6 min) in 5 l mit 40 °C, Fühler tau 60 s
+        bool fault = false;
+        float meas = 40.0f;
+        for (int i = 0; i <= 2400; i++)
+        {
+            float added = std::min(15.0f, i * 15.0f / 360.0f);
+            float mix = (5.0f * 40.0f + added * 70.0f) / (5.0f + added);
+            meas += (mix - meas) / 60.0f;
+            fault = fault || m.check(i * s, meas, 108.0f);
+        }
+        CHECK(!fault);
+    }
+    {
+        IdleHeatMonitor m; // Läutern: 20 min warme Würze (76 °C) in den Kessel, Fühler tau 60 s
+        bool fault = false;
+        float meas = 60.0f, vol = 2.0f, temp = 60.0f;
+        for (int i = 0; i <= 2400; i++)
+        {
+            if (i < 1200)
+            {
+                float add = 25.0f / 1200.0f;
+                temp = (temp * vol + 76.0f * add) / (vol + add);
+                vol += add;
+            }
+            meas += (temp - meas) / 60.0f;
+            fault = fault || m.check(i * s, meas, 108.0f);
+        }
+        CHECK(!fault);
+    }
+    {
+        IdleHeatMonitor m; // heißes Wasser einfüllen: Sprung, danach stabil/fallend
+        bool fault = false;
+        for (int i = 0; i <= 1200; i++)
+        {
+            float t = i < 120 ? 20.0f : (i < 180 ? 20.0f + (i - 120) * 0.5f : 50.0f - (i - 180) * 0.001f);
+            fault = fault || m.check(i * s, t, 108.0f);
+        }
+        CHECK(!fault);
+    }
+    {
+        IdleHeatMonitor m; // langsames Abkühlen nach dem Kochen
+        bool fault = false;
+        for (int i = 0; i <= 1200; i++)
+            fault = fault || m.check(i * s, 99.0f - i * 0.01f, 108.0f);
+        CHECK(!fault);
+    }
+    {
+        IdleHeatMonitor m;
+        CHECK(m.check(0, 109.0f, 108.0f)); // Übertemperatur sofort
+    }
+    {
+        IdleHeatMonitor m; // schwacher Heizer: 0,5 K/min mit Messrauschen
+        bool fault = false;
+        for (int i = 0; i <= 800 && !fault; i++)
+            fault = m.check(i * s, 30.0f + i * (0.5f / 60.0f) + ((i % 7) - 3) * 0.02f, 108.0f);
+        CHECK(fault);
+    }
+}
+
 static void minSwitch()
 {
     std::puts("Relais: Mindestschaltzeit 5 s auch bei Sollwertwechseln");
@@ -192,7 +284,7 @@ static void boil()
     CHECK(b.output(98.5, 100.0, 70) == 100);
     CHECK(b.output(99.2, 100.0, 70) == 70);
 
-    std::puts("Kochen: Kochzeit zählt ab Siedepunkt - 5 K, Reset außerhalb");
+    std::puts("Kochen: Kochzeit zählt ab Siedepunkt - 5 K, übersteht kurze Unterbrechungen, Reset nach 30 min");
     BoilControl c;
     for (int i = 0; i < 600; i++)
         c.track(1.0, true, 90.0, 100.0);
@@ -200,8 +292,58 @@ static void boil()
     for (int i = 0; i < 600; i++)
         c.track(1.0, true, 99.5, 100.0);
     CHECK(c.secondsAtBoil() == 600);
-    c.track(1.0, false, 99.5, 100.0);
+    for (int i = 0; i < 20 * 60; i++) // Warten auf Bestätigung, Halten unter dem Siedepunkt
+        c.track(1.0, false, 95.0, 100.0);
+    CHECK(c.secondsAtBoil() == 600); // früher 0: danach erneut volle Kochzeit erlaubt
+    c.track(1.0, true, 99.5, 100.0);
+    CHECK(c.secondsAtBoil() == 601);
+    for (int i = 0; i < 31 * 60; i++)
+        c.track(1.0, false, 60.0, 100.0);
     CHECK(c.secondsAtBoil() == 0);
+
+    std::puts("Kochen: Siedepunkt zu hoch eingestellt -> Stagnation gilt als Kochen");
+    BoilControl d;
+    double t = 96.0;
+    for (int i = 0; i < 600; i++) // Aufheizen: 0,3 K/min, keine Erkennung
+    {
+        t = std::min(98.2, t + 0.005);
+        d.track(1.0, true, t, 100.0);
+        CHECK(d.output(t, 100.0, 70) == 100 || d.boilDetected());
+    }
+    CHECK(!d.boilDetected() || t >= 98.2);
+    for (int i = 0; i < 400; i++) // kocht bei 98,2 °C, Siedepunkt steht auf 100
+        d.track(1.0, true, 98.2, 100.0);
+    CHECK(d.boilDetected());
+    CHECK(d.takeDetectionEvent() && !d.takeDetectionEvent());
+    CHECK(std::fabs(d.effectiveBoilC(100.0) - 99.2) < 0.01);
+    CHECK(d.output(98.2, 100.0, 70) == 70); // jetzt verriegelte Kochleistung
+    CHECK(d.output(95.0, 100.0, 70) == 100); // echte Abkühlung unter eff. Siedepunkt - 3 K
+    d.track(1.0, false, 98.2, 100.0);
+    CHECK(d.boilDetected()); // kurze Unterbrechung: erkannter Siedepunkt bleibt
+    for (int i = 0; i < 31 * 60; i++)
+        d.track(1.0, false, 60.0, 100.0);
+    CHECK(!d.boilDetected());
+
+    BoilControl g; // Einbruch durch Zugabe mit langsamer Erholung ist keine Stagnation
+    double v = 96.0;
+    for (int i = 0; i < 60; i++)
+        g.track(1.0, true, v, 100.0);
+    v = 95.2;
+    for (int i = 0; i < 400; i++)
+    {
+        v += 0.0019; // ~0,11 K/min Erholung
+        g.track(1.0, true, v, 100.0);
+    }
+    CHECK(!g.boilDetected());
+
+    BoilControl e; // stetiges Aufheizen knapp unter dem Siedepunkt: keine Fehl-Erkennung
+    double u = 95.0;
+    for (int i = 0; i < 1200 && u < 99.0; i++)
+    {
+        u += 0.004; // 0,24 K/min
+        e.track(1.0, true, u, 100.0);
+    }
+    CHECK(!e.boilDetected());
 }
 
 static void logs()
@@ -281,6 +423,7 @@ int main()
     spread();
     overTemperature();
     minSwitch();
+    idleHeat();
     boil();
     logs();
     std::printf("%d/%d Prüfungen bestanden\n", checks - failures, checks);

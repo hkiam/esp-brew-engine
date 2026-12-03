@@ -155,7 +155,7 @@ export default class WebConn {
         const text = await response.text().catch(() => "");
         try {
           const json = JSON.parse(text) as IApiResult;
-          if (json && typeof json === "object" && "success" in json) {
+          if (json != null && typeof json === "object" && typeof json.success === "boolean") {
             connectionOk.value = true;
             lastContact.value = Date.now();
             return { result: json, transport: false };
@@ -166,10 +166,16 @@ export default class WebConn {
         connectionOk.value = false;
         return { result: { success: false, data: null, message: text || `HTTP ${response.status}`, code: "HTTP" }, transport: false };
       }
-      const json = (await response.json()) as IApiResult;
+      const json: unknown = await response.json();
+      // Antwort ohne gültige Ergebnisstruktur (null, kein Objekt, kein success): wie ein
+      // Übertragungsfehler behandeln (ändernde Befehle werden mit derselben requestId wiederholt)
+      if (json == null || typeof json !== "object" || Array.isArray(json) || typeof (json as IApiResult).success !== "boolean") {
+        connectionOk.value = false;
+        return { result: { success: false, data: null, message: "Invalid response", code: "BAD_RESPONSE" }, transport: true };
+      }
       connectionOk.value = true;
       lastContact.value = Date.now();
-      return { result: json, transport: false };
+      return { result: json as IApiResult, transport: false };
     } catch (error: any) {
       connectionOk.value = false;
       const timeout = error?.name === "AbortError";

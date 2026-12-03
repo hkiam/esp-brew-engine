@@ -39,10 +39,10 @@ public:
 
     void from_json(const json &jsonData)
     {
-        this->id = jsonData.at("id").get<uint>();
+        this->id = jsonutil::numberAt<uint8_t>(jsonData, "id");
         this->name = jsonutil::optString(jsonData, "name", "");
-        this->preference = jsonutil::optNumber<uint>(jsonData, "preference", 0);
-        this->pinNr = (gpio_num_t)jsonData.at("pinNr").get<uint>();
+        this->preference = jsonutil::optNumber<uint8_t>(jsonData, "preference", 0);
+        this->pinNr = (gpio_num_t)jsonutil::numberAt<uint8_t>(jsonData, "pinNr");
         this->watt = jsonutil::optNumber<uint16_t>(jsonData, "watt", 0);
         this->useForMash = jsonutil::optBool(jsonData, "useForMash", true);
         this->useForBoil = jsonutil::optBool(jsonData, "useForBoil", true);

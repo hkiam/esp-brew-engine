@@ -39,6 +39,7 @@ import {
   mdiReceiptTextClock,
   mdiRestore,
   mdiShieldAlert,
+  mdiStop,
   mdiThermometerAlert,
   mdiVolumeOff,
   mdiWifiOff,
@@ -144,7 +145,28 @@ const sensorDialog = computed(() => live.sensorFault && live.running && !sensorA
 const pending = computed(() => live.pendingEvents);
 const currentEvent = computed<IBrewEvent | null>(() => pending.value[0] ?? null);
 const moreCount = computed(() => Math.max(0, pending.value.length - 1));
-const eventDialog = computed(() => currentEvent.value != null && !faultDialog.value && !sensorDialog.value);
+/*
+ * "Später": blendet den Hinweisdialog aus, ohne zu quittieren (immer bedienbar, auch bei veralteten
+ * Daten). Das Ereignis bleibt in der Warteschlange und erscheint wieder, sobald ein neueres Ereignis
+ * eintrifft oder nach EVENT_SNOOZE_MS.
+ */
+const EVENT_SNOOZE_MS = 60000;
+const eventSnooze = ref<{ maxSeq: number; until: number } | null>(null);
+const eventSnoozed = computed(() => {
+  const z = eventSnooze.value;
+  if (z == null) {
+    return false;
+  }
+  if (live.nowTick >= z.until) {
+    return false;
+  }
+  return !pending.value.some((e) => e.seq > z.maxSeq);
+});
+const eventLater = () => {
+  const maxSeq = pending.value.reduce((m, e) => Math.max(m, e.seq), 0);
+  eventSnooze.value = { maxSeq, until: Date.now() + EVENT_SNOOZE_MS };
+};
+const eventDialog = computed(() => currentEvent.value != null && !eventSnoozed.value && !faultDialog.value && !sensorDialog.value);
 // selbst quittierte seq (zur Unterscheidung "auf anderem Gerät bestätigt")
 const localAcks = new Set<number>();
 
@@ -227,7 +249,8 @@ const alarmRequest = computed(() => {
     return { key: "sensor", text: t("control.sensor_fault_running"), urgent: true };
   }
   const e = currentEvent.value;
-  if (e != null) {
+  // ausgeblendeter Hinweis ("Später"): kein Alarm, bis er wieder erscheint
+  if (e != null && eventDialog.value) {
     return { key: `ev-${e.seq}`, text: [eventTitle(e), eventText(e)].filter(Boolean).join(". "), urgent: e.kind === "fault" };
   }
   return null;
@@ -301,8 +324,9 @@ const acceptApRisk = async () => {
     toast(apiErrorText(t, te, r, "general.load_failed"), "error");
     return;
   }
-  // nur lesbare Felder nicht zurücksenden
-  const { apiPinSet: _pinSet, outputPolarityConfirmed: _polarity, ...rest } = r.data;
+  // nur lesbare Felder nicht zurücksenden; die Ausgangspolarität (invertOutputs) NIE mitsenden –
+  // sie darf nur mit ausdrücklicher Bestätigung in den Systemeinstellungen geändert werden
+  const { apiPinSet: _pinSet, outputPolarityConfirmed: _polarity, invertOutputs: _invert, confirmOutputPolarity: _confirm, ...rest } = r.data;
   const data = { ...rest, acceptDefaultApPassword: true, apiPin: "********" };
   const s = await brew.send("SaveSystemSettings", data, t("general.saved"));
   if (s.success) {
@@ -574,6 +598,10 @@ const pageStyle = computed(() => {
         <v-card-text class="text-body-1">{{ t("control.sensor_fault_running") }}</v-card-text>
         <v-card-actions>
           <v-spacer />
+          <!-- Stop immer erreichbar (auch bei veralteten Daten, nur gegen Doppeltipp gesperrt) -->
+          <v-btn v-if="live.running" color="error" variant="outlined" size="large" :prepend-icon="mdiStop" :disabled="brew.stopping.value" :loading="brew.stopping.value" @click="brew.stopProgram">
+            {{ t("control.stop") }}
+          </v-btn>
           <v-btn variant="tonal" size="large" to="/control" @click="sensorAlarmDismissed = true">{{ t("links.control") }}</v-btn>
           <v-btn color="error" variant="flat" size="large" @click="sensorAlarmDismissed = true">{{ t("general.ok") }}</v-btn>
         </v-card-actions>
@@ -602,6 +630,11 @@ const pageStyle = computed(() => {
           <p v-if="currentEvent.kind === 'finished'" class="text-body-2 text-medium-emphasis mt-2">{{ t("notify.finished_hint") }}</p>
         </v-card-text>
         <v-card-actions class="flex-wrap ga-2">
+          <!-- "Später" und Stop sind immer bedienbar (auch offline/veraltet); Hinweis bleibt offen -->
+          <v-btn variant="text" size="large" @click="eventLater">{{ t("general.later") }}</v-btn>
+          <v-btn v-if="live.running" color="error" variant="outlined" size="large" :prepend-icon="mdiStop" :disabled="brew.stopping.value" :loading="brew.stopping.value" @click="brew.stopProgram">
+            {{ t("control.stop") }}
+          </v-btn>
           <template v-if="eventNeedsConfirm">
             <v-btn variant="text" size="large" :disabled="!brew.canCommand.value" @click="ackEvent(currentEvent)">{{ t("notify.silence") }}</v-btn>
             <v-spacer />
@@ -644,7 +677,16 @@ const pageStyle = computed(() => {
               <span class="tabular">{{ live.resume.manualTarget.toFixed(1) }} {{ appStore.tempUnit }}</span>
             </template>
             <span class="label">{{ t("resume.remaining") }}</span>
-            <span class="tabular">{{ formatDuration(live.resume.remainingSeconds) }}</span>
+            <span v-if="live.resume.remainingSeconds != null" class="tabular">{{ formatDuration(live.resume.remainingSeconds) }}</span>
+            <span v-else>{{ t("resume.after_heatup") }}</span>
+            <template v-if="live.resume.overrideTarget != null">
+              <span class="label">{{ t("resume.override_target") }}</span>
+              <span class="tabular">{{ live.resume.overrideTarget.toFixed(1) }} {{ appStore.tempUnit }}</span>
+            </template>
+            <template v-if="live.resume.paused != null">
+              <span class="label">{{ t("resume.paused_label") }}</span>
+              <span>{{ live.resume.paused ? t("resume.paused_yes") : t("resume.paused_no") }}</span>
+            </template>
             <span class="label">{{ t("resume.saved_at") }}</span>
             <span class="tabular">{{ display.formatClock(live.resume.savedAt) }}</span>
           </div>

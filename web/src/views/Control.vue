@@ -8,7 +8,8 @@
  *    werden nie als 0 gesendet.
  *  - Stop/Überspringen/Quittieren nur mit Bestätigung, die die Folgen nennt. Überspringen und
  *    Verlängern senden die Rast, die beim Tippen angezeigt war (expectedStep).
- *  - Während ein Befehl läuft, sind alle Befehlsknöpfe gesperrt (kein Doppelklick).
+ *  - Während ein Befehl läuft, sind alle Befehlsknöpfe gesperrt (kein Doppelklick) – außer Stop:
+ *    Stop wird nie durch andere Befehle gesperrt, nur gegen einen doppelten Stop (stopping).
  *  - Veraltete Daten (> 6 s ohne Data): Werte grau, Countdowns stehen, Befehle gesperrt
  *    (Stop bleibt bedienbar, der Versuch schadet nicht).
  *  - Start ist gesperrt, solange ein Grund dagegen spricht; die Gründe werden alle genannt.
@@ -78,7 +79,7 @@ const theme = useTheme();
 const route = useRoute();
 const brew = useBrewCommands();
 const display = useBrewDisplay();
-const { busy, canCommand, send } = brew;
+const { busy, stopping, canCommand, send } = brew;
 
 ChartJS.register(Tooltip, PointElement, LineElement, TimeScale, LinearScale, Filler, Decimation, annotationPlugin);
 
@@ -94,7 +95,22 @@ const offline = computed(() => !connectionOk.value || live.stale);
 const mode = ref<"plan" | "manual">("plan");
 const selectedSchedule = ref<IMashSchedule | null>(null);
 // null = Eingabe leer/ungültig (wird nie gesendet)
-const manualTarget = ref<number | null>(isF.value ? 149 : 65);
+const defaultTarget = (f: boolean) => (f ? 149 : 65);
+const manualTarget = ref<number | null>(defaultTarget(isF.value));
+// Einheit geändert (z. B. Einstellungen erst nach dem Öffnen geladen, °C -> °F): unberührten
+// Vorgabewert der neuen Einheit anpassen, eigene Eingaben umrechnen statt sie falsch zu deuten
+watch(isF, (f, wasF) => {
+  const v = manualTarget.value;
+  if (v == null || f === wasF) {
+    return;
+  }
+  if (v === defaultTarget(wasF)) {
+    manualTarget.value = defaultTarget(f);
+  } else {
+    const conv = f ? (v * 9) / 5 + 32 : ((v - 32) * 5) / 9;
+    manualTarget.value = clamp(Math.round(conv * 2) / 2, 0.5, maxTargetFor(f));
+  }
+});
 const startStep = ref<number>(0);
 
 const sortedSteps = (s: IMashSchedule | null) => (s == null ? [] : [...s.steps].sort((a, b) => a.index - b.index));
@@ -222,6 +238,8 @@ const applyTarget = async () => {
     toast(t("control.invalid_target", { max: maxTemp.value }), "error");
     return;
   }
+  // neuer Sollwert: ausstehende Aufhebung des Sollwerts abbrechen (sonst würde sie ihn gleich löschen)
+  cancelClear("target");
   if ((await send("SetTemp", { targetTemp: round1(v) }, t("control.target_applied"))).success) {
     targetEditing.value = false;
   }
@@ -235,42 +253,113 @@ const applyOutput = async () => {
     toast(t("control.invalid_output"), "error");
     return;
   }
+  // neue Leistung: ausstehende Aufhebung der Leistung abbrechen
+  cancelClear("output");
   if ((await send("SetOverrideOutput", { output: Math.round(outputDraft.value) }, t("control.output_applied"))).success) {
     outputDraft.value = null;
   }
 };
 
-// Aufheben einer Übersteuerung: erst nach Ablauf der Rückgängig-Meldung senden (kein Fehltipp auf das x)
-const pendingClear = ref<"target" | "output" | null>(null);
-const scheduleClear = (what: "target" | "output") => {
-  pendingClear.value = what;
+/*
+ * Aufheben einer Übersteuerung: erst nach Ablauf der Rückgängig-Frist senden (kein Fehltipp auf das x).
+ * Je Größe (Sollwert, Leistung) ein eigener Merker und Zeitgeber:
+ *  - zwei Aufhebungen nacheinander werden beide gesendet,
+ *  - ein neu gesetzter Wert derselben Größe bricht deren ausstehende Aufhebung ab,
+ *  - eine neue Kurzmeldung löst die Aufhebung weder vorzeitig aus noch verschluckt sie
+ *    (eigener Zeitgeber statt onExpire der Meldung).
+ */
+type ClearKind = "target" | "output";
+const CLEAR_DELAY_MS = 5000;
+const pendingClears = ref<Record<ClearKind, boolean>>({ target: false, output: false });
+const clearTimers: Record<ClearKind, number | null> = { target: null, output: null };
+const cancelClear = (what: ClearKind) => {
+  const tm = clearTimers[what];
+  if (tm != null) {
+    window.clearTimeout(tm);
+    clearTimers[what] = null;
+  }
+  pendingClears.value[what] = false;
+};
+const scheduleClear = (what: ClearKind) => {
+  cancelClear(what);
+  pendingClears.value[what] = true;
+  clearTimers[what] = window.setTimeout(() => {
+    clearTimers[what] = null;
+    if (!pendingClears.value[what]) {
+      return;
+    }
+    pendingClears.value[what] = false;
+    if (what === "target") {
+      send("SetTemp", { targetTemp: null }, undefined, { force: true });
+    } else {
+      send("SetOverrideOutput", { output: null }, undefined, { force: true });
+    }
+  }, CLEAR_DELAY_MS);
   toast(what === "target" ? t("control.override_clearing") : t("control.output_clearing"), "info", {
-    timeout: 5000,
+    timeout: CLEAR_DELAY_MS,
     actionText: t("general.undo"),
-    action: () => {
-      pendingClear.value = null;
-    },
-    onExpire: () => {
-      if (pendingClear.value !== what) {
-        return;
-      }
-      pendingClear.value = null;
-      if (what === "target") {
-        send("SetTemp", { targetTemp: null }, undefined, { force: true });
-      } else {
-        send("SetOverrideOutput", { output: null }, undefined, { force: true });
-      }
-    },
+    action: () => cancelClear(what),
   });
 };
+// Rückgängig auch über den Chip selbst (die Kurzmeldung kann inzwischen ersetzt sein)
+const undoClear = (what: ClearKind) => {
+  if (pendingClears.value[what]) {
+    cancelClear(what);
+    toast(t("control.clear_undone"), "info");
+  }
+};
+// Übersteuerung inzwischen anderswo geändert/aufgehoben: ausstehende Aufhebung gilt nicht mehr
+watch(
+  () => live.manualOverrideTemperature,
+  (v, old) => {
+    if (v !== old && pendingClears.value.target) {
+      cancelClear("target");
+    }
+  },
+);
+watch(
+  () => live.manualOverrideOutput,
+  (v, old) => {
+    if (v !== old && pendingClears.value.output) {
+      cancelClear("output");
+    }
+  },
+);
+onBeforeUnmount(() => {
+  // Seite verlassen: ausstehende Aufhebungen nicht mehr stillschweigend senden
+  (["target", "output"] as Array<ClearKind>).forEach((k) => {
+    if (pendingClears.value[k]) {
+      cancelClear(k);
+      toast(t("control.clear_cancelled_leave"), "warning");
+    }
+  });
+});
 
-// Lauf zu Ende: offene Entwürfe verwerfen
+// Lauf zu Ende: offene Entwürfe und ausstehende Aufhebungen verwerfen
 watch(
   () => live.running,
   (r) => {
     if (!r) {
       targetEditing.value = false;
       outputDraft.value = null;
+      cancelClear("target");
+      cancelClear("output");
+    }
+  },
+);
+
+// Rast gewechselt, während ein Entwurf offen ist: Entwurf schließen und Bescheid geben (der Wert
+// bezog sich auf die vorige Rast und soll nicht versehentlich in die neue übernommen werden)
+watch(
+  () => live.currentStep?.index,
+  (idx, oldIdx) => {
+    if (idx === oldIdx || oldIdx === undefined) {
+      return;
+    }
+    if (targetEditing.value || outputDraft.value != null) {
+      targetEditing.value = false;
+      outputDraft.value = null;
+      toast(t("control.draft_closed_step_changed"), "warning", { timeout: 8000 });
     }
   },
 );
@@ -732,6 +821,12 @@ onMounted(() => {
     <v-alert v-if="live.sensorFault" :type="live.running ? 'error' : 'warning'" class="mb-3" :icon="mdiThermometerAlert" :title="t('control.sensor_fault_title')">
       {{ live.running ? t("control.sensor_fault_running") : t("control.sensor_fault_idle") }}
     </v-alert>
+    <v-alert v-if="live.appSession && !live.running" type="info" class="mb-3" :icon="mdiBluetooth" :title="t('control.app_session_title')">
+      {{ live.appDelayedStart ? t("control.app_delayed_start") : t("control.app_session_idle") }}
+      <div class="mt-2">
+        <v-btn :prepend-icon="mdiStop" color="error" variant="flat" :disabled="stopping" :loading="stopping" @click="brew.stopProgram">{{ t("control.stop") }}</v-btn>
+      </div>
+    </v-alert>
     <v-alert v-if="live.running && live.heatWaitPump" type="warning" class="mb-3" :icon="mdiWaterPump" :title="t('control.heat_wait_pump')">
       {{ t("control.heat_wait_pump_hint") }}
     </v-alert>
@@ -783,22 +878,24 @@ onMounted(() => {
                 class="touch-chip"
                 color="warning"
                 variant="tonal"
-                :closable="pendingClear !== 'target'"
+                :closable="!pendingClears.target"
                 :close-label="t('control.override_clear_label')"
-                :disabled="!canCommand"
+                :disabled="!pendingClears.target && !canCommand"
+                @click="undoClear('target')"
                 @click:close="scheduleClear('target')">
-                {{ pendingClear === "target" ? t("control.clearing") : `${t("control.overridden")} ${formatTemp(live.manualOverrideTemperature)} ${unit}` }}
+                {{ pendingClears.target ? t("control.clearing") : `${t("control.overridden")} ${formatTemp(live.manualOverrideTemperature)} ${unit}` }}
               </v-chip>
               <v-chip
                 v-if="live.manualOverrideOutput != null"
                 class="touch-chip"
                 color="warning"
                 variant="tonal"
-                :closable="pendingClear !== 'output'"
+                :closable="!pendingClears.output"
                 :close-label="t('control.output_clear_label')"
-                :disabled="!canCommand"
+                :disabled="!pendingClears.output && !canCommand"
+                @click="undoClear('output')"
                 @click:close="scheduleClear('output')">
-                {{ pendingClear === "output" ? t("control.clearing") : t("control.fixed_output", { pct: live.manualOverrideOutput }) }}
+                {{ pendingClears.output ? t("control.clearing") : t("control.fixed_output", { pct: live.manualOverrideOutput }) }}
               </v-chip>
               <v-chip v-if="live.boiling" class="touch-chip" color="heat" variant="tonal">{{ t("control.boil_mode") }}</v-chip>
             </div>
@@ -875,6 +972,7 @@ onMounted(() => {
                 :color="live.paused ? 'primary' : undefined"
                 :variant="live.paused ? 'flat' : 'tonal'"
                 :disabled="!canCommand"
+                :data-paused="String(live.paused)"
                 size="large"
                 @click="brew.pauseResume">
                 {{ live.paused ? t("control.resume") : t("control.pause") }}
@@ -885,7 +983,7 @@ onMounted(() => {
               <v-btn :prepend-icon="mdiSkipNext" variant="tonal" :disabled="!canCommand" size="large" @click="brew.skipStep">{{ t("control.skip_short") }}</v-btn>
             </div>
             <!-- Stop: bewusst abgesetzt, immer bedienbar (auch offline ein Versuch), mit Rückfrage -->
-            <v-btn :prepend-icon="mdiStop" color="error" variant="flat" size="large" class="stop-btn" :disabled="busy" @click="brew.stopProgram">{{ t("control.stop") }}</v-btn>
+            <v-btn :prepend-icon="mdiStop" color="error" variant="flat" size="large" class="stop-btn" :disabled="stopping" :loading="stopping" @click="brew.stopProgram">{{ t("control.stop") }}</v-btn>
           </div>
         </v-card>
 

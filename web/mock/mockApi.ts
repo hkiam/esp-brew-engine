@@ -216,7 +216,7 @@ const state = {
   stir: "Idle",
   heatWaitPump: false,
   resetReason: resumeMode ? "brownout" : "power_on",
-  resume: (resumeMode ? { schedule: "Pils (Stufenmaische)", stepIndex: 1, stepName: "Maltoserast", remainingSeconds: 1500, savedAt: bootTime - 95, manualTarget: null } : null) as Json,
+  resume: (resumeMode ? { schedule: "Pils (Stufenmaische)", stepIndex: 1, stepName: "Maltoserast", remainingSeconds: 1500, savedAt: bootTime - 95, manualTarget: null, paused: false, overrideTarget: null } : null) as Json,
   runningVersion: 0,
   notifySeq: 0,
   notifyAckSeq: 0,
@@ -691,7 +691,8 @@ const fail = (code: string, message: string) => ({ success: false, data: null, m
 
 const READ_ONLY = new Set(["Data", "GetRunningSchedule", "GetMashSchedules", "GetPIDSettings", "GetTempSettings", "GetHeaterSettings", "GetSystemSettings", "GetWifiSettings", "GetStackInfo", "GetBrewLog"]);
 const PIN_FREE = new Set([...READ_ONLY, "Stop"]);
-const blockedWhileRunning = ["Reboot", "FactoryReset", "BootIntoRecovery", "DetectTempSensors", "SaveTempSettings", "SaveSystemSettings", "ClearLog"];
+// SaveTempSettings ist wie in der Firmware im Lauf erlaubt (Rettungsweg: ausgefallenen Regelfühler abwählen)
+const blockedWhileRunning = ["Reboot", "FactoryReset", "BootIntoRecovery", "DetectTempSensors", "SaveSystemSettings", "ClearLog"];
 
 // Log-Stückelung: Punkte neuer als lastDate, aufsteigend, höchstens LOG_CHUNK
 const logChunk = (lastDate: unknown) => {
@@ -740,6 +741,8 @@ const dataPacket = (lastDate: unknown) => {
     manualOverrideOutput: state.overrideOutput,
     status: !run.active && state.resume ? "Resumable" : state.status,
     running: run.active,
+    appSession: false,
+    appDelayedStart: false,
     paused: run.paused,
     inOverTime: run.inOverTime,
     boostStatus: run.boost,
@@ -1055,6 +1058,9 @@ const handle = (cmd: string, data: Json): Json => {
       if (r.stepIndex < 0 || r.stepIndex >= sched.steps.length) return fail("OUT_OF_RANGE", "Saved step does not exist anymore");
       state.resume = null;
       beginRun(sched, r.stepIndex, r.remainingSeconds);
+      // wie die Firmware: Pause und übersteuerter Sollwert werden wiederhergestellt
+      if (r.paused === true) run.paused = true;
+      if (isNum(r.overrideTarget)) state.overrideTemp = r.overrideTarget;
       return ok();
     }
 
@@ -1148,6 +1154,12 @@ const handle = (cmd: string, data: Json): Json => {
         if (range && (data[key] < range[0] || data[key] > range[1])) return fail("OUT_OF_RANGE", `${key} must be ${range[0]}-${range[1]}`);
         if (!range && data[key] < 0) return fail("OUT_OF_RANGE", `${key} must not be negative`);
       }
+      // wie die Firmware: im Lauf sind Änderungen dieser Werte gesperrt (andere PID-Werte erlaubt)
+      if (run.active) {
+        for (const key of ["boilTemperature", "maxBoilMinutes", "maxRunHours", "maxOvertimeMinutes"]) {
+          if (data[key] !== undefined && data[key] !== pid[key]) return fail("RUNNING", `${key} cannot be changed while a program is running`);
+        }
+      }
       for (const key of Object.keys(pid)) if (data[key] !== undefined) pid[key] = data[key];
       return ok();
     }
@@ -1220,14 +1232,16 @@ const handle = (cmd: string, data: Json): Json => {
       }
       const merged = { ...system };
       for (const key of Object.keys(data)) {
-        if (["apiPin", "apiPinSet", "outputPolarityConfirmed", "recoveryAvailable"].includes(key)) continue;
+        if (["apiPin", "apiPinSet", "outputPolarityConfirmed", "recoveryAvailable", "confirmOutputPolarity"].includes(key)) continue;
+        // wie die Firmware: invertOutputs nur zusammen mit "confirmOutputPolarity": true übernehmen
+        if (key === "invertOutputs" && data.confirmOutputPolarity !== true) continue;
         merged[key] = data[key];
       }
       const problems = pinProblems(merged);
       if (problems.length) return fail("INVALID", `Invalid pins: ${problems.join("; ")}`);
       Object.assign(system, merged);
       apiPin = newPin;
-      if (typeof data.invertOutputs === "boolean") outputPolarityConfirmed = true;
+      if (typeof data.invertOutputs === "boolean" && data.confirmOutputPolarity === true) outputPolarityConfirmed = true;
       return ok();
     }
 

@@ -1,6 +1,7 @@
 <script lang="ts" setup>
 import NumberField from "@/components/NumberField.vue";
 import { apiErrorText } from "@/helpers/apiErrors";
+import { askConfirm } from "@/helpers/confirm";
 import WebConn from "@/helpers/webConn";
 import { useAppStore } from "@/store/app";
 import { useLiveStore } from "@/store/live";
@@ -141,6 +142,26 @@ const save = async (): Promise<boolean> => {
   } finally {
     saving.value = false;
   }
+};
+
+/*
+ * Speichern per Knopf. Während eines Laufs erlaubt die Firmware SaveTempSettings (Rettungsweg: einen
+ * ausgefallenen Regelfühler abwählen, damit der Lauf mit einem anderen Fühler weiterregeln kann);
+ * hier nur mit ausdrücklicher Rückfrage, weil sich damit der Messwert der Regelung sofort ändert.
+ */
+const saveClicked = async () => {
+  if (live.running) {
+    const ok = await askConfirm({
+      title: t("tempSettings.save_running_title"),
+      text: t("tempSettings.save_running_text"),
+      action: t("tempSettings.save_running_action"),
+      color: "warning",
+    });
+    if (!ok) {
+      return;
+    }
+  }
+  await save();
 };
 
 // ------------------------------------------------------------------ Bearbeiten
@@ -406,7 +427,8 @@ const calibRows = computed(() => {
 const applyCalibration = async () => {
   const sensor = calibSensor.value;
   const res = calibResult.value;
-  if (sensor == null || res == null || res.error || calibApplying.value) {
+  // Kalibrieren bleibt während eines Laufs gesperrt
+  if (sensor == null || res == null || res.error || calibApplying.value || live.running) {
     return;
   }
   calibApplying.value = true;
@@ -435,7 +457,8 @@ const ref2Rule = { min: 50, max: 110 };
 <template>
   <v-container class="pa-0" fluid>
     <!-- Betriebssicherheit: die Firmware lehnt diese Aktionen während eines Laufs ab -->
-    <v-alert v-if="live.running" type="warning" class="mb-4">{{ t("general.locked_while_running") }}</v-alert>
+    <!-- Lauf aktiv: Fühlersuche und Kalibrierung gesperrt, Speichern nur mit Rückfrage (Rettungsweg) -->
+    <v-alert v-if="live.running" type="warning" class="mb-4">{{ t("tempSettings.running_hint") }}</v-alert>
 
     <v-alert v-if="loadError" type="error" class="mb-4" :title="t('general.load_failed')">
       <div>{{ loadError }}</div>
@@ -499,7 +522,7 @@ const ref2Rule = { min: 50, max: 110 };
 
     <v-alert v-if="dirty" type="info" variant="tonal" density="compact" class="mt-4">{{ t("tempSettings.unsaved_hint") }}</v-alert>
 
-    <v-btn color="primary" variant="flat" class="mt-4 mr-2 touch-target" :loading="saving" :disabled="live.running || !loaded || saving" @click="save">
+    <v-btn color="primary" variant="flat" class="mt-4 mr-2 touch-target" :loading="saving" :disabled="!loaded || saving" @click="saveClicked">
       {{ t('general.save') }}
     </v-btn>
 
@@ -632,7 +655,7 @@ const ref2Rule = { min: 50, max: 110 };
             <v-alert v-if="saveError" type="error" class="mt-4" :title="t('general.save_failed')">
               <div class="pre-line">{{ saveError }}</div>
             </v-alert>
-            <v-alert v-if="live.running" type="warning" density="compact" class="mt-4">{{ t("general.locked_while_running") }}</v-alert>
+            <v-alert v-if="live.running" type="warning" density="compact" class="mt-4">{{ t("tempSettings.calib_locked_running") }}</v-alert>
           </div>
         </v-card-text>
 

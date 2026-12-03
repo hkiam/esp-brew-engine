@@ -65,7 +65,44 @@ int main()
     {
         std::puts("Schwacher Heizer im Gleichgewicht 2 K unter dem Soll");
         PlausibilityMonitor m;
-        CHECK(run(m, 3600, 100, 78, [](int) { return 76.0; }).empty());
+        // echter Fühler rauscht um 1 LSB (0,0625 K)
+        CHECK(run(m, 3600, 100, 78, [](int t) { return 76.0 + ((t / 240) % 2) * 0.0625; }).empty());
+    }
+    {
+        std::puts("Eingefrorener Wert knapp unter dem Ziel bei steigender Leistung");
+        PlausibilityMonitor m;
+        std::string f;
+        int t = 0;
+        for (; t < 3600 && f.empty(); t++)
+            f = m.check((int64_t)t * 1000000, 64.5, 65.0, std::min(100, 20 + t / 30), 100);
+        CHECK(!f.empty());
+        CHECK(std::string(m.lastCode()) == "SENSOR_FROZEN");
+    }
+    {
+        std::puts("Einmaischen: Temperatur fällt im Fenster, steigt danach langsam");
+        PlausibilityMonitor m;
+        // 68 -> 62 °C in 4 min (Malz), danach +0,4 K/min bei voller Leistung, Ziel 72
+        auto temp = [](int t) { return t < 240 ? 68.0 - t * (6.0 / 240) : 62.0 + (t - 240) * (0.4 / 60); };
+        CHECK(run(m, 900, 100, 72, temp).empty());
+    }
+    {
+        std::puts("Zugabe kurz vor Fensterende (Anstieg davor zählt)");
+        PlausibilityMonitor m;
+        // 50 °C, +0,5 K/min, bei 9,5 min fällt die Temperatur um 8 K (Zugabe), Ziel 72
+        auto temp = [](int t) { return t < 570 ? 50.0 + t * (0.5 / 60) : 46.75 - 8.0 + (t - 570) * (0.5 / 60) + 3.0; };
+        CHECK(run(m, 700, 100, 72, temp).empty());
+    }
+    {
+        std::puts("Weiterhin: kein Anstieg trotz Zugabe -> NO_RISE");
+        PlausibilityMonitor m;
+        auto temp = [](int t) { return t < 300 ? 50.0 : 45.0; };
+        CHECK(!run(m, 1300, 100, 72, temp).empty());
+    }
+    {
+        std::puts("Einzelner Ausreißer ersetzt keinen Anstieg");
+        PlausibilityMonitor m;
+        auto temp = [](int t) { return t == 200 ? 50.8 : 50.0; };
+        CHECK(!run(m, 700, 100, 72, temp).empty());
     }
     {
         std::puts("Relais klebt");

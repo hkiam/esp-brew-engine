@@ -37,7 +37,10 @@ const ble_uuid128_t kNotifyUuid = BLE_UUID128_INIT(0x31, 0x01, 0x9b, 0x5f, 0x80,
 const ble_uuid128_t kWriteUuid = BLE_UUID128_INIT(0x31, 0x01, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80,
                                                   0x00, 0x10, 0x00, 0x00, 0xd2, 0xcd, 0x03, 0x00);
 
-constexpr int kMaxConnections = CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
+// höchstens eine App gleichzeitig: ein zweites Handy in Reichweite könnte sonst die Session
+// übernehmen oder beenden (das G30-Protokoll kennt keine Anmeldung)
+constexpr int kMaxConnections = 1;
+static_assert(CONFIG_BT_NIMBLE_MAX_CONNECTIONS >= 1, "BLE needs at least one connection");
 constexpr TickType_t kPollTicks = pdMS_TO_TICKS(100);
 constexpr int64_t kStatusPeriodUs = 1000 * 1000;
 constexpr int64_t kMinStatusGapUs = 200 * 1000; // nach Befehlen zügig, aber gedrosselt antworten
@@ -336,6 +339,7 @@ void GrainfatherBle::taskLoop()
 
     int64_t lastTickUs = esp_timer_get_time();
     int64_t lastStatusUs = 0;
+    int lastConnections = 0;
     bool dirty = false;
 
     while (true)
@@ -354,6 +358,17 @@ void GrainfatherBle::taskLoop()
         if (setPressed.exchange(false))
         {
             ctl.pressSetOnUnit();
+            dirty = true;
+        }
+        int conns = connectionCount();
+        if (conns != lastConnections)
+        {
+            lastConnections = conns;
+            this->hardware->connectionChanged(conns); // Protokoll (nicht im NimBLE-Callback: Locks)
+        }
+        if (this->hardware->consumeAbortRequest())
+        {
+            ctl.localStop();
             dirty = true;
         }
         if (this->hardware->consumeStopRequest())

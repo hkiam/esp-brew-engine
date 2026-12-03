@@ -67,9 +67,13 @@ export interface IResumeInfo {
   schedule: string | null;
   stepIndex: number;
   stepName: string;
-  remainingSeconds: number;
+  // null: der Lauf heizte noch auf, die Rast beginnt erst nach dem Aufheizen
+  remainingSeconds: number | null;
   savedAt: number;
   manualTarget: number | null;
+  // neuere Firmware: wird beim Fortsetzen wiederhergestellt (fehlt bei älterer Firmware)
+  paused?: boolean;
+  overrideTarget?: number | null;
 }
 
 // Daten gelten als veraltet, wenn so lange kein Data-Paket mehr kam
@@ -101,6 +105,9 @@ export const useLiveStore = defineStore("live", () => {
   const heatWaitPump = ref(false);
   const paused = ref(false);
   const running = ref(false);
+  // App-Session ohne laufende Regelung (z. B. geplanter verzögerter Heizstart der App): Stop anbieten
+  const appSession = ref(false);
+  const appDelayedStart = ref(false);
   const runningSchedule = ref<string | null>(null);
   // zuletzt gelaufener Plan (für "Programm beendet" → Folgeplan anbieten)
   const lastScheduleName = ref<string | null>(null);
@@ -132,6 +139,8 @@ export const useLiveStore = defineStore("live", () => {
   // erhöht sich bei jeder Änderung des Verlaufs (billiger Auslöser für das Diagramm)
   const tempLogVersion = ref(0);
   let lastLogDate: number | null = null;
+  // erhöht sich bei jedem resetLog: Antworten auf Anfragen mit altem lastDate werden verworfen
+  let logGeneration = 0;
   let lastRunningVersion = -1;
 
   // Uhrabgleich: Restzeiten mit der Uhr des ESP rechnen
@@ -215,13 +224,25 @@ export const useLiveStore = defineStore("live", () => {
     if (webConn == null) {
       return false;
     }
+    const genAtRequest = logGeneration;
     const r = await webConn.doPostRequest({ command: "Data", data: { lastDate: lastLogDate } });
-    if (!r.success || r.data == null) {
+    if (!r.success || r.data == null || typeof r.data !== "object") {
       return false;
     }
     const d = r.data;
     lastDataAt.value = Date.now();
     nowTick.value = lastDataAt.value;
+
+    /*
+     * Neustart der Steuerung (uptime kleiner als zuvor) oder Uhr der Steuerung zurückgestellt
+     * (serverTime springt rückwärts): der gemerkte lastDate passt nicht mehr zum Log der Engine ->
+     * Verlauf komplett neu laden. Toleranz 5 s gegen Rundung/Jitter der Uhr.
+     */
+    const newUptime = num(d.uptime);
+    const newServerTime = num(d.serverTime);
+    if ((newUptime != null && uptime.value != null && newUptime < uptime.value) || (newServerTime != null && serverTime.value != null && newServerTime < serverTime.value - 5)) {
+      resetLog();
+    }
 
     if (typeof d.serverTime === "number") {
       serverOffsetMs.value = d.serverTime * 1000 - Date.now();
@@ -248,6 +269,8 @@ export const useLiveStore = defineStore("live", () => {
     heatWaitPump.value = d.heatWaitPump === true;
     paused.value = d.paused === true;
     running.value = d.running === true;
+    appSession.value = d.appSession === true;
+    appDelayedStart.value = d.appDelayedStart === true;
     runningSchedule.value = d.schedule ?? null;
     if (running.value) {
       lastScheduleName.value = runningSchedule.value;
@@ -270,19 +293,30 @@ export const useLiveStore = defineStore("live", () => {
     appHeatAllowed.value = d.appHeatAllowed === true;
     runningVersion.value = num(d.runningVersion);
 
-    // neuer Lauf: Verlauf neu beginnen (die Engine beginnt ihr Log beim Start ebenfalls neu)
+    // neuer Lauf: Verlauf neu laden (lastDate zurücksetzen). Die Engine hält ihr Log bis zu 6 h; ein
+    // anderswo gestarteter Lauf wird so mit vollständigem Verlauf angezeigt.
     if (running.value && !wasRunning && loaded.value) {
-      tempLog.value = [];
-      tempLogVersion.value += 1;
+      resetLog();
     }
 
     // Verlauf: gestückelt nachladen, solange die Engine weitere Punkte meldet
-    applyLogChunk(d);
-    let complete = d.logComplete !== false;
+    // Wurde der Verlauf seit dem Absenden zurückgesetzt (Neustart, neuer Lauf, Start), passt das Stück
+    // nicht zum neuen Stand (es enthält nur Punkte nach dem alten lastDate): verwerfen und von vorn laden.
+    let complete = true;
+    if (genAtRequest === logGeneration) {
+      applyLogChunk(d);
+      complete = d.logComplete !== false;
+    } else {
+      complete = false;
+    }
     for (let i = 0; !complete && i < MAX_LOG_CHUNKS; i++) {
+      const gen = logGeneration;
       const more = await webConn.doPostRequest({ command: "Data", data: { lastDate: lastLogDate } });
-      if (!more.success || more.data == null) {
+      if (!more.success || more.data == null || typeof more.data !== "object") {
         break;
+      }
+      if (gen !== logGeneration) {
+        continue;
       }
       if (applyLogChunk(more.data) === 0) {
         break;
@@ -387,6 +421,7 @@ export const useLiveStore = defineStore("live", () => {
     tempLog.value = [];
     tempLogVersion.value += 1;
     lastLogDate = null;
+    logGeneration += 1;
   };
 
   // ---------------------------------------------------------------- abgeleitete Werte
@@ -449,6 +484,8 @@ export const useLiveStore = defineStore("live", () => {
     heatWaitPump,
     paused,
     running,
+    appSession,
+    appDelayedStart,
     runningSchedule,
     lastScheduleName,
     currentStep,

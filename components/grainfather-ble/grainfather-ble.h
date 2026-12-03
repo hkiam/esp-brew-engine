@@ -31,6 +31,10 @@ public:
     virtual void alarm(Alarm a) = 0;           // Summer o. ä.
     // true, wenn die Hardware lokal gestoppt wurde und die Heizung im Kern aus sein soll
     virtual bool consumeStopRequest() { return false; }
+    // true nach einem lokalen Stopp (Web, Taster, Schutzabschaltung): Session im Kern beenden
+    virtual bool consumeAbortRequest() { return false; }
+    // Zahl der verbundenen Apps hat sich geändert (aus dem gf-Task, nicht aus dem BLE-Callback)
+    virtual void connectionChanged(int connections) { (void)connections; }
 };
 
 struct BleStatus

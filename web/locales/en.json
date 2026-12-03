@@ -161,7 +161,7 @@
     "block_fault": "Start blocked: safety shutdown not acknowledged ({reason})",
     "block_resume": "Start blocked: an interrupted run must be resumed or discarded first",
     "block_settings": "Loading controller settings …",
-    "clearing": "Clearing …",
+    "clearing": "Clearing … (tap to undo)",
     "config_fault_title": "Configuration fault – heating blocked",
     "config_fault_link": "Go to system settings",
     "confirm": "Confirm",
@@ -213,7 +213,14 @@
     "warn_default_ap": "Warning: the access point uses the publicly known default password.",
     "status_config": "Configuration fault",
     "status_confirm": "Waiting",
-    "status_resumable": "Interrupted"
+    "status_resumable": "Interrupted",
+    "state_changed_retry": "The state has changed in the meantime – please check and tap again.",
+    "clear_undone": "Clearing undone",
+    "clear_cancelled_leave": "Page left: clearing the override was cancelled",
+    "draft_closed_step_changed": "The step has changed – your unapplied input was discarded. Please enter it again for the new step.",
+    "app_session_title": "Grainfather app active",
+    "app_delayed_start": "The app has scheduled a delayed heat start. It stays scheduled even without a connected app; \"Stop\" cancels it.",
+    "app_session_idle": "An app session is active, heating is off. \"Stop\" ends the session."
   },
   "links": {
     "control": "Control",
@@ -291,7 +298,8 @@
     "max_run_hours": "Maximum run time without schedule (manual/app)",
     "max_run_hours_hint": "A manual run or a run controlled by the Grainfather app without a schedule is ended with a safety shutdown after this time. Range 1–24 h, default 6 h.",
     "max_overtime_minutes": "Maximum overtime of a rest",
-    "max_overtime_minutes_hint": "If a rest still has not reached its temperature this long after the planned time (overtime), a safety shutdown follows – e.g. with a broken heater or a misplaced sensor. Range 10–600 min, default 90 min."
+    "max_overtime_minutes_hint": "If a rest still has not reached its temperature this long after the planned time (overtime), a safety shutdown follows – e.g. with a broken heater or a misplaced sensor. Range 10–600 min, default 90 min.",
+    "locked_while_running": "While a program is running, boil temperature, maximum boil time, maximum run time and maximum overtime are locked. The other values can be saved."
   },
   "heaterSettings": {
     "name": "Name",
@@ -395,7 +403,12 @@
     "calib_point1": "Ice water",
     "calib_point2": "Boiling water",
     "calib_apply_hint": "\"Apply\" enters the values for the sensor and saves the sensor settings immediately (including other unsaved changes in the list).",
-    "calib_apply": "Apply"
+    "calib_apply": "Apply",
+    "running_hint": "A program is running: sensor search and calibration are locked. Saving is possible after confirmation, e.g. to deselect a failed control sensor.",
+    "save_running_title": "Save while running?",
+    "save_running_text": "A program is running. Sensor settings take effect on the control loop immediately (reading, correction, control sensor). Only save if intended – e.g. to deselect a failed control sensor. At least one working sensor must remain selected for control.",
+    "save_running_action": "Save anyway",
+    "calib_locked_running": "Calibration is locked while a program is running."
   },
   "import": {
     "name": "Name",
@@ -601,7 +614,6 @@
     "notification_missing_step": "The notification “{name}” refers to a rest that no longer exists. Please assign a rest or delete the notification."
   },
   "systemSettings": {
-    "mash_cant_be_converted": "Mash Schedules are not automaticly converted, please update then manualy!",
     "onewire_pin": "Onewire Pin Nr",
     "onewire_pin_tooltip": "GPIO number for the 1-Wire temperature sensors (DS18B20)",
     "display_scl_pin": "Display SCL Pin Nr",
@@ -667,10 +679,16 @@
     "pin_remove_confirm_title": "Remove PIN?",
     "pin_remove_confirm_text": "Afterwards anyone on the Wi-Fi can operate the controller without a PIN. The other settings on this page are saved as well.",
     "polarity_title": "Outputs locked",
-    "polarity_text": "Outputs are locked until the polarity (invert outputs) has been checked and saved once. Until then heater and pump stay off and a start is refused.",
-    "polarity_howto": "How to check: look at the device while idle (no program running). With an SSR the control LED must be off, with a relay module the relay must not be energised. If the LED is lit or the relay is energised, toggle \"Invert outputs\". Then save, restart and check again.",
-    "polarity_field_hint": "Polarity not confirmed yet: check this setting and save, otherwise the outputs stay locked.",
-    "no_buzzer_hint": "No hardware buzzer configured (pin 0): notifications and alarms only beep in an open browser."
+    "polarity_text": "Outputs are locked until the polarity (invert outputs) has been checked and explicitly confirmed. Until then heater and pump stay off and a start is refused.",
+    "polarity_howto": "How to check: look at the device while idle (no program running). With an SSR the control LED must be off, with a relay module the relay must not be energised. If the LED is lit or the relay is energised, toggle \"Invert outputs\". Then tick the confirmation, save, restart and check again.",
+    "polarity_field_hint": "Polarity not confirmed yet: check this setting, tick the confirmation and save, otherwise the outputs stay locked.",
+    "no_buzzer_hint": "No hardware buzzer configured (pin 0): notifications and alarms only beep in an open browser.",
+    "polarity_confirm_title": "Confirm output polarity",
+    "polarity_confirm_warning": "A wrong polarity switches the heater PERMANENTLY ON while idle (fire and scalding hazard). Only confirm after checking on the device that the SSR LED is off / the relay is released while idle. Without the tick, \"Invert outputs\" is not saved.",
+    "polarity_changed_warning": "\"Invert outputs\" was changed. Saving requires the confirmation; check again after the restart.",
+    "polarity_confirm_check": "I have checked the output polarity",
+    "polarity_confirm_required": "\"Invert outputs\" was changed: please check the output polarity and tick the confirmation.",
+    "scale_change_converts": "On save, the controller converts all stored mash schedules to the new unit. The manual target and the temperature log are cleared. Please review the schedules afterwards."
   },
   "refractometer": {
     "original_gravity": "Original Gravity",
@@ -706,7 +724,16 @@
     "UNCERTAIN": "Result unclear – checking status",
     "TIMEOUT": "No response from the controller",
     "NETWORK": "No connection to the controller",
-    "HTTP": "Controller error"
+    "HTTP": "Controller error",
+    "BUSY": "Another command is still in progress – please wait a moment",
+    "BAD_RESPONSE": "Invalid response from the controller",
+    "PUMP_CONFLICT": "Conflict: a step switches the pump off, but heating requires the pump",
+    "NO_HEATER": "No heater enabled for this mode (or heating requires the pump but no pump pin is configured)",
+    "TOO_DEEP": "Request nested too deeply",
+    "LIMIT": "Limit reached",
+    "HOLD_LIMIT": "Program held too long (pause/confirmation) – heating stopped, the run can be resumed",
+    "IDLE_HEATING": "Temperature rising while no program runs – outputs disabled, re-confirm polarity",
+    "LOW_MEMORY": "Not enough free memory right now – please try again in a moment"
   },
   "fault": {
     "title": "Safety shutdown",
@@ -727,7 +754,12 @@
       "MAX_RUN_TIME": "Maximum run time without schedule exceeded. Heating has been switched off.",
       "MAX_OVERTIME": "The rest did not reach its target for too long (maximum overtime). Check heating power, sensor and volume.",
       "TASK_START": "Control tasks could not be started (out of memory). Please restart the device.",
-      "OTHER": "The controller switched off heating for safety reasons."
+      "OTHER": "The controller switched off heating for safety reasons.",
+      "IDLE_HEATING": "The temperature is rising although no program is running. The heater output is stuck or the output polarity is wrong. The outputs were disabled; the polarity must be re-confirmed in the system settings. Disconnect the kettle from mains and check!",
+      "HOLD_LIMIT": "The program was held for a very long time (pause or pending confirmation, at least 4 h or the maximum run time). Heating was stopped; after acknowledging, the run can be resumed.",
+      "PUMP_CONFLICT": "A step switches the pump off, but heating requires the pump. Check the schedule or the \"heating requires pump\" setting.",
+      "NO_HEATER": "No heater is enabled for this mode, or heating requires the pump but no pump pin is configured.",
+      "TASK_EXCEPTION": "Internal error in the controller. Heating was switched off. Restart the device; the run can be resumed afterwards."
     }
   },
   "notify": {
@@ -746,19 +778,24 @@
     "start_next": "Start “{name}” …"
   },
   "resume": {
-    "title": "Resume run after restart?",
+    "title": "Continue the interrupted run?",
     "plan": "Schedule",
     "step": "Rest",
     "remaining": "Remaining",
     "saved_at": "Interrupted at",
-    "hint": "The controller restarted during a run. Heating stays off until you decide.",
+    "hint": "The run was interrupted (restart or safety shutdown). Heating stays off until you decide. After a safety shutdown, fix the cause first.",
     "resume": "Resume",
     "discard": "Discard",
     "discard_title": "Discard interrupted run?",
     "discard_text": "The saved state is deleted and cannot be resumed anymore.",
     "discard_action": "Discard",
     "resumed": "Run resumed",
-    "discarded": "Interrupted run discarded"
+    "discarded": "Interrupted run discarded",
+    "after_heatup": "Step starts after heating up",
+    "override_target": "Overridden target",
+    "paused_label": "Paused",
+    "paused_yes": "Yes – stays paused after resuming",
+    "paused_no": "No"
   },
   "reset": {
     "title": "Unexpected restart",
