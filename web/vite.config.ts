@@ -8,6 +8,7 @@ import vuetify, { transformAssetUrls } from "vite-plugin-vuetify";
 // Utilities
 import { defineConfig, loadEnv } from "vite";
 import { viteSingleFile } from "vite-plugin-singlefile";
+import mockApi from "./mock/mockApi";
 
 // Read main version from parent and write to .env, seems imposible to include it directly
 const packageVersion = fs.readFileSync("../version", "utf8");
@@ -30,6 +31,8 @@ export default defineConfig(({ command, mode }) => {
         },
       }),
       viteSingleFile(),
+      // Entwicklung: MOCK=1 -> simulierte Engine, BREW_TARGET=http://192.168.4.1 -> Proxy zum ESP
+      ...(command === "serve" && process.env.MOCK ? [mockApi()] : []),
       // {
       //   name: 'build-script',
       //   closeBundle() {
@@ -53,6 +56,23 @@ export default defineConfig(({ command, mode }) => {
     },
     server: {
       port: 3000,
+      proxy:
+        command === "serve" && !process.env.MOCK
+          ? {
+              "/api": {
+                target: process.env.BREW_TARGET ?? "http://brewengine",
+                changeOrigin: true,
+                // Origin und Cookies (von localhost) entfernen: die Engine lehnt fremde Origins ab
+                // und hat eine begrenzte Headerlänge
+                configure: (proxy: any) =>
+                  proxy.on("proxyReq", (r: any) => {
+                    r.removeHeader("origin");
+                    r.removeHeader("cookie");
+                    r.removeHeader("referer");
+                  }),
+              },
+            }
+          : undefined,
     },
     css: {
       preprocessorOptions: {

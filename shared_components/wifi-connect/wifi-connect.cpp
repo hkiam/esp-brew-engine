@@ -5,10 +5,21 @@
  */
 #include "wifi-connect.h"
 
+#include <algorithm>
+#include <cstring>
+
 using namespace std;
 using json = nlohmann::json;
 
 static const char *TAG = "WiFiConnect";
+
+// Begrenztes Kopieren in die festen wifi_config-Felder (früher strcpy -> Pufferüberlauf)
+template <size_t N>
+static void copyField(uint8_t (&dst)[N], const string &src)
+{
+    memset(dst, 0, N);
+    memcpy(dst, src.data(), std::min(src.size(), N - 1));
+}
 
 WiFiConnect::WiFiConnect(SettingsManager *settingsManager)
 {
@@ -94,6 +105,12 @@ void WiFiConnect::printTime()
 
 void WiFiConnect::obtainTime()
 {
+    // Läuft im Event-Loop-Task: nicht blockieren (früher bis zu 40 s Warten).
+    // SNTP synchronisiert im Hintergrund; die BrewEngine gleicht Zeitsprünge aus.
+    if (esp_sntp_enabled())
+    {
+        return;
+    }
     ESP_LOGI(TAG, "Initializing SNTP");
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, this->ntpServer.c_str());
@@ -101,19 +118,6 @@ void WiFiConnect::obtainTime()
     sntp_set_sync_mode(SNTP_SYNC_MODE_SMOOTH);
 #endif
     esp_sntp_init();
-
-    // wait for time to be set
-    time_t now = 0;
-    struct tm timeinfo;
-    int retry = 0;
-    const int retry_count = 20;
-    while (sntp_get_sync_status() == SNTP_SYNC_STATUS_RESET && ++retry < retry_count)
-    {
-        ESP_LOGI(TAG, "Waiting for system time to be set... (%d/%d)", retry, retry_count);
-        vTaskDelay(2000 / portTICK_PERIOD_MS);
-    }
-    time(&now);
-    localtime_r(&now, &timeinfo);
 }
 
 // must be static limitation of esp-idf or freertos
@@ -125,7 +129,7 @@ void WiFiConnect::wifi_event_handler(void *arg, esp_event_base_t event_base, int
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
     {
-        ESP_LOGI(TAG, "Start Connect - ssid:%s password:%s ", instance->ssid.c_str(), instance->password.c_str());
+        ESP_LOGI(TAG, "Start Connect - ssid:%s", instance->ssid.c_str());
 
         esp_wifi_connect();
     }
@@ -143,10 +147,10 @@ void WiFiConnect::wifi_event_handler(void *arg, esp_event_base_t event_base, int
     // }
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
     {
-        ESP_LOGI(TAG, "Disconnected");
+        ESP_LOGI(TAG, "Disconnected, reconnecting");
+        xEventGroupClearBits(instance->s_wifi_event_group, WIFI_CONNECTED_BIT);
         vTaskDelay(2000 / portTICK_PERIOD_MS);
         esp_wifi_connect();
-        xEventGroupClearBits(instance->s_wifi_event_group, WIFI_CONNECTED_BIT);
     }
     else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
     {
@@ -159,7 +163,6 @@ void WiFiConnect::wifi_event_handler(void *arg, esp_event_base_t event_base, int
         if (instance->setTime)
         {
             instance->obtainTime();
-            instance->printTime();
         }
     }
 }
@@ -189,8 +192,8 @@ void WiFiConnect::wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &this->wifi_event_handler, this, &instance_got_ip));
 
     wifi_config_t wifi_config{};
-    strcpy((char *)wifi_config.sta.ssid, this->ssid.c_str());
-    strcpy((char *)wifi_config.sta.password, this->password.c_str());
+    copyField(wifi_config.sta.ssid, this->ssid);
+    copyField(wifi_config.sta.password, this->password);
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
@@ -198,29 +201,18 @@ void WiFiConnect::wifi_init_sta(void)
 
     ESP_LOGI(TAG, "wifi_init_sta finished.");
 
-    /* Waiting until either the connection is established (WIFI_CONNECTED_BIT) or connection failed for the maximum
-     * number of re-tries (WIFI_FAIL_BIT). The bits are set by event_handler() (see above) */
-    EventBits_t bits = xEventGroupWaitBits(this->s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT, pdFALSE, pdFALSE, portMAX_DELAY);
-
-    /* xEventGroupWaitBits() returns the bits before the call returned, hence we can test which event actually
-     * happened. */
+    // Höchstens 30 s auf die erste Verbindung warten. Danach startet die Steuerung trotzdem
+    // (Bedienung per Taster/BLE möglich); der Event-Handler bleibt registriert und verbindet
+    // bei jedem Abbruch neu (früher: Handler abgemeldet -> nach WLAN-Abbruch nie wieder online).
+    EventBits_t bits = xEventGroupWaitBits(this->s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(30000));
     if (bits & WIFI_CONNECTED_BIT)
     {
-        ESP_LOGI(TAG, "Connected to ap ssid:%s password:%s", this->ssid.c_str(), this->password.c_str());
-    }
-    else if (bits & WIFI_FAIL_BIT)
-    {
-        ESP_LOGI(TAG, "Failed to connect to ssid:%s, password:%s", this->ssid.c_str(), this->password.c_str());
+        ESP_LOGI(TAG, "Connected to ap ssid:%s", this->ssid.c_str());
     }
     else
     {
-        ESP_LOGE("WifiConnect", "UNEXPECTED EVENT");
+        ESP_LOGW(TAG, "No connection to ssid:%s yet, continuing boot and retrying in background", this->ssid.c_str());
     }
-
-    /* The event will not be processed after unregister */
-    ESP_ERROR_CHECK(esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip));
-    ESP_ERROR_CHECK(esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id));
-    vEventGroupDelete(this->s_wifi_event_group);
 }
 
 void WiFiConnect::wifi_init_softap(void)
@@ -242,15 +234,22 @@ void WiFiConnect::wifi_init_softap(void)
 
     wifi_config_t wifi_config = {};
 
-    strcpy((char *)wifi_config.ap.ssid, this->ssid.c_str());
-    strcpy((char *)wifi_config.ap.password, this->password.c_str());
+    copyField(wifi_config.ap.ssid, this->ssid);
+    copyField(wifi_config.ap.password, this->password);
     wifi_config.ap.channel = this->apChannel;
     wifi_config.ap.max_connection = 10;
     // wifi_config.ap.pmf_cfg.required = true;
     wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
 
-    if (strlen(this->password.c_str()) == 0)
+    if (this->password.empty())
     {
+        wifi_config.ap.authmode = WIFI_AUTH_OPEN;
+    }
+    else if (this->password.size() < 8)
+    {
+        // WPA2 verlangt >= 8 Zeichen; früher ESP_ERROR_CHECK-Abbruch -> Boot-Schleife
+        ESP_LOGE(TAG, "AP password shorter than 8 characters, starting open access point!");
+        memset(wifi_config.ap.password, 0, sizeof(wifi_config.ap.password));
         wifi_config.ap.authmode = WIFI_AUTH_OPEN;
     }
 
@@ -264,7 +263,7 @@ void WiFiConnect::wifi_init_softap(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "Wifi Access Point finished. ssid:%s password:%s channel:%d", this->ssid.c_str(), this->password.c_str(), this->apChannel);
+    ESP_LOGI(TAG, "Wifi Access Point finished. ssid:%s channel:%d", this->ssid.c_str(), this->apChannel);
 }
 
 json WiFiConnect::Scan()
@@ -279,14 +278,17 @@ json WiFiConnect::Scan()
     scanConfig.scan_type = WIFI_SCAN_TYPE_ACTIVE;
     scanConfig.show_hidden = true;
 
-    esp_wifi_scan_start(&scanConfig, true);
-
-    ESP_ERROR_CHECK(esp_wifi_scan_get_ap_records(&number, ap_info));
-
-    ESP_ERROR_CHECK(esp_wifi_scan_get_ap_num(&ap_count));
-    ESP_LOGI(TAG, "Total APs scanned = %u", ap_count);
-
     json jNetworks = json::array({});
+
+    // Fehler beim Scan dürfen das Gerät nicht neu starten (früher ESP_ERROR_CHECK)
+    if (esp_wifi_scan_start(&scanConfig, true) != ESP_OK ||
+        esp_wifi_scan_get_ap_num(&ap_count) != ESP_OK ||
+        esp_wifi_scan_get_ap_records(&number, ap_info) != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Wifi scan failed");
+        return jNetworks;
+    }
+    ESP_LOGI(TAG, "Total APs scanned = %u", ap_count);
 
     for (int idx = 0; (idx < number) && (idx < ap_count); ++idx)
     {
@@ -332,11 +334,15 @@ json WiFiConnect::Scan()
     return jNetworks;
 }
 
+// Platzhalter (8 Zeichen = gültige WPA-Länge); wird er unverändert zurückgeschickt, bleibt das Passwort
+static const char *kPasswordPlaceholder = "********";
+
 json WiFiConnect::GetSettingsJson()
 {
     json jWifiSettings;
     jWifiSettings["ssid"] = this->ssid;
-    jWifiSettings["password"] = this->password;
+    // Passwort nie ausliefern: nur ein Platzhalter, der beim Speichern "unverändert" bedeutet
+    jWifiSettings["password"] = this->password.empty() ? "" : kPasswordPlaceholder;
     jWifiSettings["enableAP"] = this->enableAP;
     jWifiSettings["maxPower"] = this->maxWifiPower;
 
@@ -347,12 +353,28 @@ void WiFiConnect::SaveSettingsJson(json config)
 {
     if (!config["ssid"].is_null() && config["ssid"].is_string())
     {
-        this->ssid = config["ssid"];
+        string ssid = config["ssid"];
+        if (!ssid.empty() && ssid.size() <= 32)
+        {
+            this->ssid = ssid;
+        }
     }
 
     if (!config["password"].is_null() && config["password"].is_string())
     {
-        this->password = config["password"];
+        string password = config["password"];
+        if (password == kPasswordPlaceholder)
+        {
+            // unverändert lassen
+        }
+        else if (password.empty() || (password.size() >= 8 && password.size() <= 63))
+        {
+            this->password = password;
+        }
+        else
+        {
+            ESP_LOGW(TAG, "Ignoring wifi password with invalid length (8..63 required)");
+        }
     }
 
     if (!config["enableAP"].is_null() && config["enableAP"].is_boolean())

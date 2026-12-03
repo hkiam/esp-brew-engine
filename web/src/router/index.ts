@@ -1,69 +1,27 @@
 // Composables
 import { createRouter, createWebHistory } from "vue-router";
 
+// meta.title: i18n-Schlüssel für die Kopfzeile, meta.wide: Seite nutzt die volle Breite,
+// meta.bare: ohne Navigation (Kesselansicht)
 const routes = [
   {
     path: "/",
     component: () => import("@/layouts/default/View.vue"),
     children: [
-      {
-        path: "",
-        name: "Home",
-        // route level code-splitting
-        // this generates a separate chunk (about.[hash].js) for this route
-        // which is lazy-loaded when the route is visited.
-        component: () => import(/* webpackChunkName: "home" */ "@/views/Control.vue"),
-      },
-      {
-        path: "control",
-        name: "Control",
-        component: () => import(/* webpackChunkName: "Control" */ "@/views/Control.vue"),
-      },
-      {
-        path: "import",
-        name: "Import",
-        component: () => import(/* webpackChunkName: "Import" */ "@/views/Import.vue"),
-      },
-      {
-        path: "refractometer",
-        name: "Refractometer",
-        component: () => import(/* webpackChunkName: "Refractometer" */ "@/views/Refractometer.vue"),
-      },
-      {
-        path: "mashschedules",
-        name: "MashSchedules",
-        component: () => import(/* webpackChunkName: "MashSchedules" */ "@/views/MashSchedules.vue"),
-      },
-      {
-        path: "pidsettings",
-        name: "PidSettings",
-        component: () => import(/* webpackChunkName: "PidSettings" */ "@/views/PidSettings.vue"),
-      },
-      {
-        path: "tempsettings",
-        name: "TempSettings",
-        component: () => import(/* webpackChunkName: "TempSettings" */ "@/views/TempSettings.vue"),
-      },
-      {
-        path: "wifiSettings",
-        name: "WifiSettings",
-        component: () => import(/* webpackChunkName: "WifiSettings" */ "@/views/WifiSettings.vue"),
-      },
-      {
-        path: "systemSettings",
-        name: "SystemSettings",
-        component: () => import(/* webpackChunkName: "SystemSettings" */ "@/views/SystemSettings.vue"),
-      },
-      {
-        path: "heaterSettings",
-        name: "HeaterSettings",
-        component: () => import(/* webpackChunkName: "HeaterSettings" */ "@/views/HeaterSettings.vue"),
-      },
-      {
-        path: "clientSettings",
-        name: "ClientSettings",
-        component: () => import(/* webpackChunkName: "ClientSettings" */ "@/views/ClientSettings.vue"),
-      },
+      { path: "", name: "Home", component: () => import("@/views/Control.vue"), meta: { title: "links.control", wide: true } },
+      { path: "control", name: "Control", component: () => import("@/views/Control.vue"), meta: { title: "links.control", wide: true } },
+      { path: "kettle", name: "Kettle", component: () => import("@/views/Kettle.vue"), meta: { title: "kettle.title", bare: true } },
+      { path: "more", name: "More", component: () => import("@/views/More.vue"), meta: { title: "links.more" } },
+      { path: "import", name: "Import", component: () => import("@/views/Import.vue"), meta: { title: "links.import" } },
+      { path: "refractometer", name: "Refractometer", component: () => import("@/views/Refractometer.vue"), meta: { title: "links.refractometer" } },
+      { path: "mashschedules", name: "MashSchedules", component: () => import("@/views/MashSchedules.vue"), meta: { title: "links.schedules" } },
+      { path: "pidsettings", name: "PidSettings", component: () => import("@/views/PidSettings.vue"), meta: { title: "links.pid_settings" } },
+      { path: "tempsettings", name: "TempSettings", component: () => import("@/views/TempSettings.vue"), meta: { title: "links.temp_settings" } },
+      { path: "wifiSettings", name: "WifiSettings", component: () => import("@/views/WifiSettings.vue"), meta: { title: "links.wifi" } },
+      { path: "systemSettings", name: "SystemSettings", component: () => import("@/views/SystemSettings.vue"), meta: { title: "links.system" } },
+      { path: "heaterSettings", name: "HeaterSettings", component: () => import("@/views/HeaterSettings.vue"), meta: { title: "links.heater" } },
+      { path: "clientSettings", name: "ClientSettings", component: () => import("@/views/ClientSettings.vue"), meta: { title: "links.client" } },
+      { path: ":pathMatch(.*)*", redirect: "/" },
     ],
   },
 ];
@@ -71,6 +29,7 @@ const routes = [
 const router = createRouter({
   history: createWebHistory(process.env.BASE_URL),
   routes,
+  scrollBehavior: () => ({ top: 0 }),
 });
 
 export default router;

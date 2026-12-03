@@ -1,0 +1,104 @@
+/*
+ * Globale Styles. Systemschrift statt Roboto/Google Fonts (läuft offline im AP-Modus und sieht auf
+ * jedem Gerät nativ aus); Zahlen mit festen Ziffernbreiten, damit Countdown und Messwerte nicht springen.
+ */
+:root {
+  --be-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+html,
+body {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.v-application,
+.v-application [class*="text-h"],
+.v-application [class*="text-body"],
+.v-application [class*="text-subtitle"],
+.v-application [class*="text-caption"],
+.v-application [class*="text-overline"],
+.v-application [class*="text-button"] {
+  font-family: var(--be-font) !important;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Einheitlicher Seitenrahmen für Einstellungsseiten */
+.page {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 16px;
+}
+@media (min-width: 960px) {
+  .page {
+    padding: 24px 32px 48px;
+  }
+}
+.page-title {
+  font-size: 1.5rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  margin: 4px 0 16px;
+}
+
+/* Abschnittsüberschrift (ersetzt die früheren dicken Trennlinien) */
+.section-title {
+  font-size: 0.75rem;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.6;
+  margin: 28px 0 10px;
+}
+
+.label {
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  opacity: 0.6;
+  font-weight: 600;
+}
+
+/* Statuspunkt mit Puls (laufend) */
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.dot.pulse {
+  animation: be-pulse 1.6s ease-in-out infinite;
+}
+@keyframes be-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 currentColor;
+    opacity: 1;
+  }
+  50% {
+    box-shadow: 0 0 0 4px transparent;
+    opacity: 0.55;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot.pulse {
+    animation: none;
+  }
+}
+
+/* Platz für die untere Navigation auf dem Handy */
+.v-main {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Handy: Karten etwas weniger Innenabstand */
+@media (max-width: 599px) {
+  .page .v-card.pa-4,
+  .page-wide .v-card.pa-4 {
+    padding: 14px !important;
+  }
+}

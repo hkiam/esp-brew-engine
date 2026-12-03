@@ -71,6 +71,13 @@ public:
 
     bool setTime = true;
 
+    // Access Point mit öffentlich bekanntem Standardpasswort (oder offen): jeder in Funkreichweite
+    // könnte die Heizung steuern
+    bool ApPasswordIsPublic() const
+    {
+        return this->enableAP && (this->password.size() < 8 || this->password == "EspBrewEngine123");
+    }
+
     std::function<string(std::string)> GotIpCallback;
 
     string Hostname = "";

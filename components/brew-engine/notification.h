@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include "nlohmann_json.hpp"
+#include "json-util.h"
 
 using namespace std;
 using namespace std::chrono;
@@ -15,8 +16,13 @@ public:
     string message;
     int timeFromStart;
     system_clock::time_point timePoint;
-    bool buzzer;
-    bool done;
+    bool buzzer = true;
+    bool done = false;
+    // Bezug: start = timeFromStart Minuten nach Programmstart; stepStart = nach Beginn der Haltezeit
+    // von Rast stepIndex; stepEnd = timeFromStart Minuten VOR Ende der Haltezeit von Rast stepIndex
+    string ref = "start";
+    int stepIndex = 0;
+    int sourceIndex = -1; // Laufzeit: Position im Plan (Fortsetzen nach Neustart)
 
     json to_json()
     {
@@ -33,21 +39,25 @@ public:
         jNotification["timePoint"] = seconds;
         jNotification["buzzer"] = this->buzzer;
         jNotification["done"] = this->done;
+        jNotification["ref"] = this->ref;
+        jNotification["stepIndex"] = this->stepIndex;
 
         return jNotification;
     }
 
     void from_json(const json &jsonData)
     {
-        this->name = jsonData["name"].get<string>();
-        this->timeFromStart = jsonData["timeFromStart"].get<int>();
-        this->buzzer = jsonData["buzzer"].get<bool>();
+        this->name = jsonutil::optString(jsonData, "name", "");
+        this->timeFromStart = jsonutil::numberAt<int>(jsonData, "timeFromStart");
+        this->buzzer = jsonutil::optBool(jsonData, "buzzer", true);
         this->done = false; // this can never come from json, always from control loop
-
-        if (!jsonData["message"].is_null() && jsonData["message"].is_string())
+        this->message = jsonutil::optString(jsonData, "message", this->message);
+        this->ref = jsonutil::optString(jsonData, "ref", "start");
+        if (this->ref != "stepStart" && this->ref != "stepEnd")
         {
-            this->message = jsonData["message"];
+            this->ref = "start";
         }
+        this->stepIndex = jsonutil::optNumber<int>(jsonData, "stepIndex", 0);
     }
 
 protected:

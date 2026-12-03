@@ -5,7 +5,7 @@
  */
 
 // Composables
-import { createApp } from "vue";
+import { createApp, watch } from "vue";
 
 import { createI18n } from "vue-i18n";
 
@@ -14,15 +14,14 @@ import de from "../locales/de.json";
 import en from "../locales/en.json";
 import nl from "../locales/nl.json";
 
-// Pina Store
-import { createPinia } from "pinia";
-
 // Plugins
 import { registerPlugins } from "@/plugins";
 import App from "./App.vue";
 import { getBrowserLocale } from "./helpers/locale";
-import WebConn from "./helpers/webConn";
+import WebConn, { connectionOk } from "./helpers/webConn";
 import { useAppStore } from "./store/app";
+import { useLiveStore } from "./store/live";
+import "./styles/main.css";
 
 // Configure i18n
 const i18n = createI18n({
@@ -32,26 +31,40 @@ const i18n = createI18n({
   legacy: false,
 });
 
-const pinia = createPinia();
 const app = createApp(App);
 
+// registriert Vuetify, Router und Pinia (früher zusätzlich eine zweite Pinia-Instanz)
 registerPlugins(app);
-app.use(pinia);
 
-let rootUrl = `${window.location.origin}/`;
+const rootUrl = `${window.location.origin}/`;
 
-// Swap for development, so we can run localy but send api to brewengine
-if (import.meta.env.MODE === "development") {
-  rootUrl = "http://brewengine/";
-}
+// Entwicklung: der Vite-Dev-Server leitet /api an den ESP weiter (BREW_TARGET) oder simuliert ihn (MOCK=1)
 
 const webConn = new WebConn(rootUrl);
 app.provide("webConn", webConn);
 
-// Call the store so it can already get system settings
+// Einstellungen und Pläne laden (mit Wiederholung, bis die Steuerung antwortet)
 const appStore = useAppStore();
 appStore.rootUrl = rootUrl;
-appStore.getSystemSettings();
+appStore.loadWithRetry();
+
+// Live-Daten global pollen (Kopfzeile, Hinweise auf allen Seiten)
+const live = useLiveStore();
+live.start(webConn);
+
+// Einheit laufend aus Data.tempUnit übernehmen
+watch(
+  () => live.tempUnit,
+  (u) => appStore.applyTempUnit(u),
+);
+
+// Nach einer Wiederverbindung Einstellungen und Pläne neu laden (Steuerung kann neu gestartet
+// oder auf einem anderen Gerät umgestellt worden sein)
+watch(connectionOk, (ok, before) => {
+  if (ok && before === false) {
+    appStore.loadWithRetry();
+  }
+});
 
 app.use(i18n);
 app.mount("#app");

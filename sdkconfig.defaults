@@ -33,3 +33,30 @@ CONFIG_MQTT_TRANSPORT_WEBSOCKET_SECURE=y
 #
 CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=15
 CONFIG_ESP_PHY_MAX_TX_POWER=15
+#
+# Bluetooth (Grainfather-App, nur BLE-Peripheral über NimBLE)
+#
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BLE_ONLY=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=n
+
+# WLAN + BLE + Power-Management passen sonst nicht ins IRAM des ESP32 (Überlauf ~2 KB).
+# Kostet nur WLAN-Spitzendurchsatz, für die Weboberfläche irrelevant.
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+
+# Webserver: Browser senden lange Header (sec-ch-ua, Accept-Language ...)
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+
+# Task-Watchdog: Mess-, Regel- und Ausgabetask melden sich an. Hängt einer davon länger als 10 s,
+# startet das Gerät neu (Heizung aus, Lauf danach fortsetzbar) statt mit eingefrorenem Ausgang weiterzulaufen.
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
