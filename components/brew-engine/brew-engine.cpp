@@ -8,6 +8,8 @@
 #include <cstdio>
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "esp_task_wdt.h"
+#include "esp_app_desc.h"
 
 using namespace std;
 using json = nlohmann::json;
@@ -21,6 +23,8 @@ constexpr uint8_t LCD_ENABLE = 0x04;
 constexpr uint8_t LCD_BACKLIGHT = 0x08;
 constexpr uint8_t LCD_ROW_OFFSETS[] = {0x00, 0x40, 0x14, 0x54};
 }
+
+static string getHeader(httpd_req_t *req, const char *name);
 
 // esp http server only works with static handlers, no other option atm then to save a pointer.
 BrewEngine *mainInstance;
@@ -36,6 +40,100 @@ bool BrewEngine::validOutputPin(int pin)
 {
 	// 0 = deaktiviert; GPIO 6-11 sind der SPI-Flash, 34-39 sind reine Eingänge
 	return pin == 0 || (GPIO_IS_VALID_OUTPUT_GPIO(pin) && !(pin >= 6 && pin <= 11));
+}
+
+void BrewEngine::setHighImpedance(gpio_num_t pin)
+{
+	// Eingang ohne Pull-up/-down: ein SSR/Relais sieht weder high noch low aktiv (bei beiden Polaritäten aus)
+	gpio_config_t config = {};
+	config.pin_bit_mask = 1ULL << pin;
+	config.mode = GPIO_MODE_INPUT;
+	config.pull_up_en = GPIO_PULLUP_DISABLE;
+	config.pull_down_en = GPIO_PULLDOWN_DISABLE;
+	config.intr_type = GPIO_INTR_DISABLE;
+	gpio_config(&config);
+}
+
+std::vector<safety::PinUse> BrewEngine::pinUses()
+{
+	using safety::PinKind;
+	std::vector<safety::PinUse> uses;
+	for (size_t i = 0; i < this->heaters.size(); i++)
+	{
+		uses.push_back({"Heater " + to_string(i + 1) + " (" + this->heaters[i]->name + ")", (int)this->heaters[i]->pinNr, PinKind::Power});
+	}
+	uses.push_back({"Stir", (int)this->stir_PIN, PinKind::Power});
+	uses.push_back({"Buzzer", (int)this->buzzer_PIN, PinKind::Signal});
+	uses.push_back({"Stir button", (int)this->stirButton_PIN, PinKind::Input});
+	uses.push_back({"Schedule button", (int)this->scheduleButton_PIN, PinKind::Input});
+	uses.push_back({"Next schedule button", (int)this->nextScheduleButton_PIN, PinKind::Input});
+	uses.push_back({"1-Wire", (int)this->oneWire_PIN, PinKind::Bus});
+	if (this->displayScl_PIN && this->displaySda_PIN)
+	{
+		uses.push_back({"Display SCL", (int)this->displayScl_PIN, PinKind::Bus});
+		uses.push_back({"Display SDA", (int)this->displaySda_PIN, PinKind::Bus});
+	}
+	return uses;
+}
+
+void BrewEngine::checkPinConfiguration()
+{
+	auto uses = this->pinUses();
+	auto report = safety::checkPins(uses);
+	this->pinWarnings = report.warnings;
+	for (auto &w : report.warnings)
+	{
+		ESP_LOGW(TAG, "Pin warning: %s", w.c_str());
+	}
+	if (!report.errors.empty())
+	{
+		// Doppelbelegung/ungeeigneter Pin: betroffene Ausgänge bleiben hochohmig, Heizen ist gesperrt
+		this->configFault = "Pin configuration: " + safety::joinLines(report.errors);
+		ESP_LOGE(TAG, "%s", this->configFault.c_str());
+		for (size_t i = 0; i < this->heaters.size(); i++)
+		{
+			auto heater = this->heaters[i];
+			if (safety::roleAffected(uses, uses[i].role))
+			{
+				heater->watt = 0;
+				if (heater->pinNr > GPIO_NUM_0 && GPIO_IS_VALID_GPIO(heater->pinNr))
+				{
+					this->setHighImpedance(heater->pinNr);
+				}
+				heater->pinNr = GPIO_NUM_0;
+			}
+		}
+		if (safety::roleAffected(uses, "Stir"))
+		{
+			this->stir_PIN = GPIO_NUM_0;
+		}
+		if (safety::roleAffected(uses, "Buzzer"))
+		{
+			this->buzzer_PIN = GPIO_NUM_0;
+		}
+		// Eingänge mit Pull-up auf einem Ausgangspin könnten ein SSR einschalten -> ebenfalls abschalten
+		if (safety::roleAffected(uses, "Stir button"))
+		{
+			this->stirButton_PIN = GPIO_NUM_0;
+		}
+		if (safety::roleAffected(uses, "Schedule button"))
+		{
+			this->scheduleButton_PIN = GPIO_NUM_0;
+		}
+		if (safety::roleAffected(uses, "Next schedule button"))
+		{
+			this->nextScheduleButton_PIN = GPIO_NUM_0;
+		}
+		if (safety::roleAffected(uses, "1-Wire"))
+		{
+			this->oneWire_PIN = GPIO_NUM_NC;
+		}
+		if (safety::roleAffected(uses, "Display SCL") || safety::roleAffected(uses, "Display SDA"))
+		{
+			this->displayScl_PIN = GPIO_NUM_0;
+			this->displaySda_PIN = GPIO_NUM_0;
+		}
+	}
 }
 
 void BrewEngine::initOutputPin(gpio_num_t pin)
@@ -64,11 +162,50 @@ void BrewEngine::InitOutputs()
 	this->readSystemSettings();
 	this->readHeaterSettings();
 
+	if (!this->polarityConfirmed)
+	{
+		// Ohne bestätigte Polarität wissen wir nicht, welcher Pegel "aus" ist. Früher wurde bei leerem
+		// oder gelöschtem NVS der Kconfig-Standard angenommen: bei invertierter Verdrahtung lief die
+		// Heizung dann ab dem Booten auf voller Leistung. Jetzt bleiben alle Ausgänge hochohmig.
+		// Pin-Prüfung trotzdem zuerst: ein Taster/I²C/1-Wire auf einem Heizerpin bekäme sonst seinen
+		// Pull-up und könnte einen Treiber über den hochohmigen Pin einschalten.
+		this->checkPinConfiguration();
+		string pinFault = this->configFault;
+		this->configFault = "Output polarity not confirmed: check 'Invert outputs' in the system settings and save them once";
+		if (!pinFault.empty())
+		{
+			this->configFault += "; " + pinFault;
+		}
+		ESP_LOGE(TAG, "%s", this->configFault.c_str());
+		for (auto const &heater : this->heaters)
+		{
+			if (heater->pinNr > GPIO_NUM_0 && validOutputPin(heater->pinNr))
+			{
+				this->setHighImpedance(heater->pinNr);
+			}
+		}
+		for (gpio_num_t pin : {this->stir_PIN, this->buzzer_PIN})
+		{
+			if (pin > GPIO_NUM_0 && validOutputPin(pin))
+			{
+				this->setHighImpedance(pin);
+			}
+		}
+		this->stir_PIN = GPIO_NUM_0;
+		this->buzzer_PIN = GPIO_NUM_0;
+		this->stirStatusText = "Disabled";
+		this->outputsEnabled = false;
+		return;
+	}
+
 	if (this->invertOutputs)
 	{
 		this->gpioHigh = 0;
 		this->gpioLow = 1;
 	}
+
+	this->checkPinConfiguration();
+	this->outputsEnabled = true;
 
 	this->initHeaters();
 
@@ -101,6 +238,26 @@ void BrewEngine::Init()
 
 	this->readTempSensorSettings();
 
+	switch (esp_reset_reason())
+	{
+	case ESP_RST_POWERON: this->resetReason = "power_on"; break;
+	case ESP_RST_SW: this->resetReason = "software"; break;
+	case ESP_RST_PANIC: this->resetReason = "panic"; break;
+	case ESP_RST_INT_WDT: this->resetReason = "int_wdt"; break;
+	case ESP_RST_TASK_WDT: this->resetReason = "task_wdt"; break;
+	case ESP_RST_WDT: this->resetReason = "wdt"; break;
+	case ESP_RST_BROWNOUT: this->resetReason = "brownout"; break;
+	case ESP_RST_DEEPSLEEP: this->resetReason = "deep_sleep"; break;
+	case ESP_RST_EXT: this->resetReason = "external"; break;
+	default: this->resetReason = "unknown"; break;
+	}
+	this->tempLog.reserve(); // fester Speicher, kein Wachsen während des Laufs
+	this->readRunState();
+	if (this->resetReason != "power_on" && this->resetReason != "software")
+	{
+		this->logEvent("system", "Restart after " + this->resetReason);
+	}
+
 	this->initOneWire();
 
 	this->detectOnewireTemperatureSensors();
@@ -111,9 +268,16 @@ void BrewEngine::Init()
 	this->initButtons();
 	this->initDisplay();
 
-	xTaskCreate(&this->readLoop, "readloop_task", 4096, this, 5, NULL);
+	xTaskCreate(&this->readLoop, "readloop_task", 8192, this, 5, NULL);
 
 	this->server = this->startWebserver();
+
+	if (!this->resumeInfo.is_null())
+	{
+		// unterbrochener Lauf: nicht selbst heizen, aber auf sich aufmerksam machen
+		std::lock_guard<std::recursive_mutex> lock(this->stateMutex);
+		this->raiseEvent("notification", "Interrupted run", "The device restarted during a run (" + this->resetReason + "). Resume or discard it.", true, 3);
+	}
 }
 
 void BrewEngine::initHeaters()
@@ -133,7 +297,14 @@ void BrewEngine::initHeaters()
 		}
 
 		ESP_LOGI(TAG, "Heater %s Configured", heater->name.c_str());
-		this->initOutputPin(heater->pinNr);
+		if (this->outputsEnabled)
+		{
+			this->initOutputPin(heater->pinNr);
+		}
+		else
+		{
+			this->setHighImpedance(heater->pinNr); // Polarität unbestätigt: hochohmig lassen
+		}
 	}
 }
 
@@ -369,7 +540,7 @@ void BrewEngine::initButtons()
 
 	ESP_LOGI(TAG, "Button inputs initialized (stir GPIO%d, schedule GPIO%d, next schedule GPIO%d)",
 		this->stirButton_PIN, this->scheduleButton_PIN, this->nextScheduleButton_PIN);
-	xTaskCreate(&this->buttonLoop, "button_task", 6144, this, 4, NULL); // start() -> loadSchedule braucht Stack
+	xTaskCreate(&this->buttonLoop, "button_task", 8192, this, 4, NULL); // start() -> loadSchedule braucht Stack
 }
 
 void BrewEngine::buttonLoop(void *arg)
@@ -450,9 +621,13 @@ void BrewEngine::buttonLoop(void *arg)
 			}
 		}
 
-		// Plan-Taster: langer Druck (2 s) = Stop, auch während einer App-Session (Not-Aus am Gerät).
-		// In einer App-Session ist der kurze Druck SET und wird erst beim Loslassen ausgewertet.
-		bool scheduleDown = pressed(scheduleButton);
+		// Plan-Taster:
+		//  - langer Druck (2 s): läuft etwas -> Stop (auch während einer App-Session, Not-Aus am Gerät);
+		//    sonst Start des gewählten Plans. Früher startete/stoppte schon ein kurzer Druck, ein
+		//    versehentliches Antippen beendete so einen laufenden Sud.
+		//  - kurzer Druck: wartende Bestätigung erteilen, sonst Hinweise/Störung quittieren;
+		//    in einer App-Session wirkt er wie SET am G30.
+		pressed(scheduleButton);
 		bool appSession = false;
 		{
 			std::lock_guard<std::recursive_mutex> lock(instance->stateMutex);
@@ -462,34 +637,55 @@ void BrewEngine::buttonLoop(void *arg)
 		{
 			scheduleButton.longHandled = true;
 			std::lock_guard<std::recursive_mutex> lock(instance->stateMutex);
-			ESP_LOGW(TAG, "Stop by long press");
-			instance->stopUnlocked();
-			instance->Beep(2);
-		}
-		if (appSession && scheduleButton.released && !scheduleButton.longHandled)
-		{
-			// Während einer Grainfather-Session wirkt der kurze Druck wie SET am G30
-			ESP_LOGI(TAG, "SET pressed by button");
-			instance->PressSetCallback();
-		}
-		if (scheduleDown && !appSession)
-		{
-			std::lock_guard<std::recursive_mutex> lock(instance->stateMutex);
 			if (instance->controlRun)
 			{
-				ESP_LOGI(TAG, "Schedule stopped by button");
-				instance->stop();
+				ESP_LOGW(TAG, "Stop by long press");
+				instance->stopUnlocked();
+				instance->logEvent("stop", "Stopped by button");
+				instance->Beep(2);
+			}
+			else if (instance->selectedMashScheduleName.empty())
+			{
+				ESP_LOGW(TAG, "No schedule selected; ignoring long press");
+				instance->Beep(3);
 			}
 			else
 			{
-				if (instance->selectedMashScheduleName.empty())
+				ESP_LOGI(TAG, "Schedule started by button");
+				string error;
+				if (!instance->start(&error))
 				{
-					ESP_LOGW(TAG, "No schedule selected; ignoring schedule button");
+					instance->logEvent("error", "Start by button refused: " + error);
+					instance->Beep(3);
+				}
+			}
+		}
+		if (scheduleButton.released && !scheduleButton.longHandled)
+		{
+			if (appSession)
+			{
+				ESP_LOGI(TAG, "SET pressed by button");
+				instance->PressSetCallback();
+			}
+			else
+			{
+				std::lock_guard<std::recursive_mutex> lock(instance->stateMutex);
+				if (instance->awaitingConfirm.has_value())
+				{
+					ESP_LOGI(TAG, "Confirmed by button");
+					instance->confirm(std::nullopt);
 				}
 				else
 				{
-					ESP_LOGI(TAG, "Schedule started by button");
-					instance->start();
+					if (instance->notifyLog.oldestOpen())
+					{
+						instance->notifyLog.ack(instance->notifyLog.seq());
+					}
+					if (!instance->faultAcked)
+					{
+						instance->faultAcked = true;
+						instance->logEvent("fault", "Fault acknowledged by button");
+					}
 				}
 			}
 		}
@@ -545,7 +741,24 @@ void BrewEngine::readSystemSettings()
 #if defined(CONFIG_InvertOutputs)
 	configInvertOutputs = true;
 #endif
-	this->invertOutputs = this->settingsManager->Read("invertOutputs", configInvertOutputs);
+	// Polarität gilt nur als bekannt, wenn sie einmal bewusst gespeichert wurde ("outPolConf").
+	// Früher wurde beim ersten Lesen der Kconfig-Standard ins NVS geschrieben und galt danach als
+	// eingestellt; nach einem NVS-Fehler oder Werksreset konnte so "aus" zu "voll an" werden.
+	this->polarityConfirmed = this->settingsManager->IsOpen() && this->settingsManager->Exists("outPolConf") &&
+							  this->settingsManager->Exists("invertOutputs");
+	this->invertOutputs = this->polarityConfirmed ? this->settingsManager->Read("invertOutputs", configInvertOutputs) : configInvertOutputs;
+
+	this->appHeatAllowed = this->settingsManager->Read("appHeat", false);
+	this->heatRequiresPump = this->settingsManager->Read("heatReqPump", false);
+	this->apiPin = this->settingsManager->Read("apiPin", (string) "");
+	if (!this->apiPin.empty() && (this->apiPin.size() < 4 || this->apiPin.size() > 8 ||
+								  !std::all_of(this->apiPin.begin(), this->apiPin.end(), [](char c)
+											   { return c >= '0' && c <= '9'; })))
+	{
+		ESP_LOGE(TAG, "Stored API PIN is invalid, ignoring it");
+		this->apiPin.clear();
+	}
+	this->acceptDefaultApPassword = this->settingsManager->Read("acceptDefAp", false);
 
 	// mqtt
 	this->mqttUri = this->settingsManager->Read("mqttUri", (string)CONFIG_MQTT_URI);
@@ -561,144 +774,173 @@ void BrewEngine::readSystemSettings()
 	ESP_LOGI(TAG, "Reading System Settings Done");
 }
 
-void BrewEngine::saveSystemSettingsJson(json config)
+string BrewEngine::saveSystemSettingsJson(json config)
 {
 	ESP_LOGI(TAG, "Saving System Settings");
 
-	if (!config["onewirePin"].is_null() && config["onewirePin"].is_number_integer())
+	// Erst alles prüfen, dann schreiben. Früher wurden Pins einzeln übernommen: ein Heizer auf dem
+	// Summer-Pin oder zwei Taster auf einem Eingang ließen sich speichern.
+	auto pinField = [&](const char *key, int current) -> int
 	{
-		int pin = config["onewirePin"];
-		if (validOutputPin(pin))
+		return config.contains(key) && config[key].is_number_integer() ? config[key].get<int>() : current;
+	};
+	int oneWire = pinField("onewirePin", this->settingsManager->Read("onewirePin", (uint16_t)CONFIG_ONEWIRE));
+	int scl = pinField("displaySclPin", this->settingsManager->Read("displaySclPin", (uint16_t)CONFIG_DISPLAY_SCL));
+	int sda = pinField("displaySdaPin", this->settingsManager->Read("displaySdaPin", (uint16_t)CONFIG_DISPLAY_SDA));
+	int stir = pinField("stirPin", this->settingsManager->Read("stirPin", (uint16_t)CONFIG_STIR));
+	int stirButton = pinField("stirButtonPin", this->settingsManager->Read("stirButtonPin", (uint16_t)CONFIG_STIR_BUTTON));
+	int schedButton = pinField("scheduleButtonPin", this->settingsManager->Read("schedButtonPin", (uint16_t)CONFIG_SCHEDULE_BUTTON));
+	int nextButton = pinField("nextScheduleButtonPin", this->settingsManager->Read("nextSchedBtnPin", (uint16_t)CONFIG_NEXT_SCHEDULE_BUTTON));
+	int buzzer = pinField("buzzerPin", this->settingsManager->Read("buzzerPin", (uint16_t)CONFIG_BUZZER));
+
+	using safety::PinKind;
+	std::vector<safety::PinUse> uses;
+	for (size_t i = 0; i < this->heaters.size(); i++)
+	{
+		uses.push_back({"Heater " + to_string(i + 1) + " (" + this->heaters[i]->name + ")", (int)this->heaters[i]->pinNr, PinKind::Power});
+	}
+	uses.push_back({"Stir", stir, PinKind::Power});
+	uses.push_back({"Buzzer", buzzer, PinKind::Signal});
+	uses.push_back({"Stir button", stirButton, PinKind::Input});
+	uses.push_back({"Schedule button", schedButton, PinKind::Input});
+	uses.push_back({"Next schedule button", nextButton, PinKind::Input});
+	uses.push_back({"1-Wire", oneWire, PinKind::Bus});
+	if (scl && sda)
+	{
+		uses.push_back({"Display SCL", scl, PinKind::Bus});
+		uses.push_back({"Display SDA", sda, PinKind::Bus});
+	}
+	auto report = safety::checkPins(uses);
+	if (oneWire == 0)
+	{
+		report.errors.push_back("1-Wire: a pin is required");
+	}
+	bool requiresPump = config.contains("heatRequiresPump") && config["heatRequiresPump"].is_boolean() ? config["heatRequiresPump"].get<bool>() : this->heatRequiresPump;
+	if (requiresPump && stir == 0)
+	{
+		report.errors.push_back("heatRequiresPump needs a stir/pump pin");
+	}
+	if (!report.errors.empty())
+	{
+		return safety::joinLines(report.errors);
+	}
+
+	string pinValue;
+	bool pinChange = false;
+	if (config.contains("apiPin") && config["apiPin"].is_string())
+	{
+		pinValue = config["apiPin"].get<string>();
+		if (pinValue != "********")
 		{
-			this->settingsManager->Write("onewirePin", (uint16_t)pin);
-			this->oneWire_PIN = (gpio_num_t)pin;
+			bool digits = std::all_of(pinValue.begin(), pinValue.end(), [](char c)
+									  { return c >= '0' && c <= '9'; });
+			if (!pinValue.empty() && (pinValue.size() < 4 || pinValue.size() > 8 || !digits))
+			{
+				return "apiPin must be 4-8 digits";
+			}
+			pinChange = true;
 		}
-		else
-		{
-			ESP_LOGW(TAG, "Ignoring invalid pin %d for onewirePin", pin);
-		}
 	}
-	if (!config["displaySclPin"].is_null() && config["displaySclPin"].is_number())
-	{
-		this->settingsManager->Write("displaySclPin", (uint16_t)config["displaySclPin"]);
-		this->displayScl_PIN = (gpio_num_t)config["displaySclPin"];
-	}
-	if (!config["displaySdaPin"].is_null() && config["displaySdaPin"].is_number())
-	{
-		this->settingsManager->Write("displaySdaPin", (uint16_t)config["displaySdaPin"]);
-		this->displaySda_PIN = (gpio_num_t)config["displaySdaPin"];
-	}
-	if (!config["displayAddress"].is_null() && config["displayAddress"].is_number_unsigned())
+	if (config.contains("displayAddress") && config["displayAddress"].is_number_unsigned())
 	{
 		uint8_t address = (uint8_t)config["displayAddress"];
-		if (address >= 0x08 && address <= 0x77)
+		if (address < 0x08 || address > 0x77)
 		{
-			this->settingsManager->Write("displayAddr", address);
-			this->displayAddress = address;
+			return "displayAddress must be 0x08-0x77";
 		}
 	}
-	if (!config["stirPin"].is_null() && config["stirPin"].is_number_integer())
+	if (!config["temperatureScale"].is_null() && config["temperatureScale"].is_number() && (uint8_t)config["temperatureScale"] != this->temperatureScale && (this->controlRun || !this->resumeInfo.is_null()))
 	{
-		int pin = config["stirPin"];
-		if (validOutputPin(pin))
-		{
-			this->settingsManager->Write("stirPin", (uint16_t)pin);
-			if (pin != this->stir_PIN)
-			{
-				// alten Ausgang sicher abschalten (früher lief das Rührwerk am alten Pin weiter, Review #30);
-				// der neue Pin wird erst nach dem Neustart initialisiert
-				if (this->stirRun)
-				{
-					this->stopStir();
-					this->extStirOwned = false;
-				}
-				if (this->stir_PIN)
-				{
-					gpio_set_level(this->stir_PIN, this->gpioLow);
-				}
-				this->stir_PIN = (gpio_num_t)0; // bis zum Neustart kein Rührwerk
-			}
-		}
-		else
-		{
-			ESP_LOGW(TAG, "Ignoring invalid pin %d for stirPin", pin);
-		}
+		// Ein Wechsel C/F während des Betriebs würde Soll- und Istwerte in verschiedenen Einheiten mischen
+		return "Temperature scale cannot be changed while running or while a run can be resumed";
 	}
-	if (!config["stirButtonPin"].is_null() && config["stirButtonPin"].is_number())
+
+	// ---- übernehmen
+	this->settingsManager->Write("onewirePin", (uint16_t)oneWire);
+	this->settingsManager->Write("displaySclPin", (uint16_t)scl);
+	this->settingsManager->Write("displaySdaPin", (uint16_t)sda);
+	this->settingsManager->Write("stirButtonPin", (uint16_t)stirButton);
+	this->settingsManager->Write("schedButtonPin", (uint16_t)schedButton);
+	this->settingsManager->Write("nextSchedBtnPin", (uint16_t)nextButton);
+	// Pins wirken erst nach dem Neustart (Ein-/Ausgänge werden beim Booten eingerichtet)
+
+	if (config.contains("displayAddress") && config["displayAddress"].is_number_unsigned())
 	{
-		int pin = config["stirButtonPin"];
-		if (pin >= 0 && pin <= 33 && (pin == 0 || GPIO_IS_VALID_GPIO(pin)))
-		{
-			this->settingsManager->Write("stirButtonPin", (uint16_t)pin);
-			this->stirButton_PIN = (gpio_num_t)pin;
-		}
+		this->settingsManager->Write("displayAddr", (uint8_t)config["displayAddress"]);
 	}
-	if (!config["scheduleButtonPin"].is_null() && config["scheduleButtonPin"].is_number())
+	if ((int)this->settingsManager->Read("stirPin", (uint16_t)CONFIG_STIR) != stir)
 	{
-		int pin = config["scheduleButtonPin"];
-		if (pin >= 0 && pin <= 33 && (pin == 0 || GPIO_IS_VALID_GPIO(pin)))
+		this->settingsManager->Write("stirPin", (uint16_t)stir);
+		// alten Ausgang sicher abschalten (Review #30); der neue Pin wird erst nach dem Neustart initialisiert
+		if (this->stirRun)
 		{
-			this->settingsManager->Write("schedButtonPin", (uint16_t)pin);
-			this->scheduleButton_PIN = (gpio_num_t)pin;
+			this->stopStir();
+			this->extStirOwned = false;
 		}
+		if (this->stir_PIN)
+		{
+			gpio_set_level(this->stir_PIN, this->gpioLow);
+		}
+		this->stir_PIN = (gpio_num_t)0; // bis zum Neustart kein Rührwerk
 	}
-	if (!config["nextScheduleButtonPin"].is_null() && config["nextScheduleButtonPin"].is_number())
+	if ((int)this->settingsManager->Read("buzzerPin", (uint16_t)CONFIG_BUZZER) != buzzer)
 	{
-		int pin = config["nextScheduleButtonPin"];
-		if (pin >= 0 && pin <= 33 && (pin == 0 || GPIO_IS_VALID_GPIO(pin)))
+		this->settingsManager->Write("buzzerPin", (uint16_t)buzzer);
+		if (this->buzzer_PIN > 0)
 		{
-			this->settingsManager->Write("nextSchedBtnPin", (uint16_t)pin);
-			this->nextScheduleButton_PIN = (gpio_num_t)pin;
+			gpio_set_level(this->buzzer_PIN, this->gpioLow);
 		}
-	}
-	if (!config["buzzerPin"].is_null() && config["buzzerPin"].is_number_integer())
-	{
-		int pin = config["buzzerPin"];
-		if (validOutputPin(pin))
-		{
-			this->settingsManager->Write("buzzerPin", (uint16_t)pin);
-			if (pin != this->buzzer_PIN)
-			{
-				if (this->buzzer_PIN > 0)
-				{
-					gpio_set_level(this->buzzer_PIN, this->gpioLow);
-				}
-				this->buzzer_PIN = (gpio_num_t)0; // neuer Pin ist erst nach dem Neustart initialisiert
-			}
-		}
-		else
-		{
-			ESP_LOGW(TAG, "Ignoring invalid pin %d for buzzerPin", pin);
-		}
+		this->buzzer_PIN = (gpio_num_t)0; // neuer Pin ist erst nach dem Neustart initialisiert
 	}
 	if (!config["buzzerTime"].is_null() && config["buzzerTime"].is_number())
 	{
-		this->settingsManager->Write("buzzerTime", (uint8_t)config["buzzerTime"]);
-		this->buzzerTime = (uint8_t)config["buzzerTime"];
+		uint8_t buzzerTime = (uint8_t)std::clamp(config["buzzerTime"].get<int>(), 1, 10);
+		this->settingsManager->Write("buzzerTime", buzzerTime);
+		this->buzzerTime = buzzerTime;
 	}
 	if (!config["invertOutputs"].is_null() && config["invertOutputs"].is_boolean())
 	{
-		// wirkt erst nach dem Neustart (Pegel gpioHigh/gpioLow werden beim Start festgelegt)
+		// wirkt erst nach dem Neustart (Pegel gpioHigh/gpioLow werden beim Start festgelegt);
+		// "outPolConf" markiert die Polarität als bewusst eingestellt
 		this->settingsManager->Write("invertOutputs", (bool)config["invertOutputs"]);
+		this->settingsManager->Write("outPolConf", (uint8_t)1);
 	}
 	if (!config["mqttUri"].is_null() && config["mqttUri"].is_string())
 	{
 		this->settingsManager->Write("mqttUri", (string)config["mqttUri"]);
 		this->mqttUri = config["mqttUri"];
 	}
-	if (!config["temperatureScale"].is_null() && config["temperatureScale"].is_number() && (uint8_t)config["temperatureScale"] != this->temperatureScale && this->controlRun)
-	{
-		// Ein Wechsel C/F während des Betriebs würde Soll- und Istwerte in verschiedenen Einheiten mischen
-		ESP_LOGW(TAG, "Temperature scale cannot be changed while running, ignoring");
-	}
-	else if (!config["temperatureScale"].is_null() && config["temperatureScale"].is_number() && (uint8_t)config["temperatureScale"] <= Fahrenheit)
+	if (!config["temperatureScale"].is_null() && config["temperatureScale"].is_number() && (uint8_t)config["temperatureScale"] <= Fahrenheit)
 	{
 		uint8_t scale = (uint8_t)config["temperatureScale"];
 		this->settingsManager->Write("tempScale", scale); // key is limited to x chars so we shorten it
 		this->temperatureScale = (TemperatureScale)config["temperatureScale"];
 	}
+	if (config.contains("appHeatAllowed") && config["appHeatAllowed"].is_boolean())
+	{
+		this->appHeatAllowed = config["appHeatAllowed"];
+		this->settingsManager->Write("appHeat", this->appHeatAllowed);
+	}
+	if (config.contains("heatRequiresPump") && config["heatRequiresPump"].is_boolean())
+	{
+		this->heatRequiresPump = config["heatRequiresPump"];
+		this->settingsManager->Write("heatReqPump", this->heatRequiresPump);
+	}
+	if (config.contains("acceptDefaultApPassword") && config["acceptDefaultApPassword"].is_boolean())
+	{
+		this->acceptDefaultApPassword = config["acceptDefaultApPassword"];
+		this->settingsManager->Write("acceptDefAp", this->acceptDefaultApPassword);
+	}
+	if (pinChange)
+	{
+		std::lock_guard<std::mutex> apiLock(this->apiMutex);
+		this->apiPin = pinValue;
+		this->settingsManager->Write("apiPin", pinValue);
+		this->pinFailures = 0;
+	}
 
 	ESP_LOGI(TAG, "Saving System Settings Done");
+	return "";
 }
 
 void BrewEngine::readSettings()
@@ -775,6 +1017,12 @@ void BrewEngine::readSettings()
 
 	this->boilTemperatureC = std::clamp<float>(this->settingsManager->Read("boilTemp10", (uint16_t)1000) / 10.0f, 80.0f, 105.0f);
 	this->boilPowerPercent = std::clamp<uint8_t>(this->settingsManager->Read("boilPower", (uint8_t)100), 10, 100);
+
+	this->boostOffsetK = std::clamp<uint8_t>(this->settingsManager->Read("boostOffK", (uint8_t)8), 1, 30);
+	this->maxBoilMinutes = std::clamp<uint16_t>(this->settingsManager->Read("maxBoilMin", (uint16_t)150), 30, 600);
+	this->maxRunHours = std::clamp<uint8_t>(this->settingsManager->Read("maxRunHours", (uint8_t)6), 1, 24);
+	this->maxOvertimeMinutes = std::clamp<uint16_t>(this->settingsManager->Read("maxOvertime", (uint16_t)180), 10, 600);
+	this->kettleVolumeL = std::min<uint16_t>(this->settingsManager->Read("kettleVolL", (uint16_t)0), 500);
 }
 
 void BrewEngine::setMashSchedule(const json &jSchedule, bool persist)
@@ -867,6 +1115,11 @@ void BrewEngine::savePIDSettings()
 	this->settingsManager->Write("boostModeUntil", this->boostModeUntil);
 	this->settingsManager->Write("boilTemp10", (uint16_t)std::lround(this->boilTemperatureC * 10));
 	this->settingsManager->Write("boilPower", this->boilPowerPercent);
+	this->settingsManager->Write("boostOffK", this->boostOffsetK);
+	this->settingsManager->Write("maxBoilMin", this->maxBoilMinutes);
+	this->settingsManager->Write("maxRunHours", this->maxRunHours);
+	this->settingsManager->Write("maxOvertime", this->maxOvertimeMinutes);
+	this->settingsManager->Write("kettleVolL", this->kettleVolumeL);
 
 	ESP_LOGI(TAG, "Saving PID Settings Done");
 }
@@ -1137,6 +1390,32 @@ void BrewEngine::saveHeaterSettings(const json &jHeaters)
 		throw;
 	}
 
+	// neue Heizerpins gegen alle anderen Pins prüfen (Doppelbelegung mit Rührwerk, Summer, Tastern ...)
+	{
+		using safety::PinKind;
+		std::vector<safety::PinUse> uses;
+		for (size_t i = 0; i < newHeaters.size(); i++)
+		{
+			uses.push_back({"Heater " + to_string(i + 1) + " (" + newHeaters[i]->name + ")", (int)newHeaters[i]->pinNr, PinKind::Power});
+		}
+		for (auto &u : this->pinUses())
+		{
+			if (u.role.rfind("Heater ", 0) != 0)
+			{
+				uses.push_back(u);
+			}
+		}
+		auto report = safety::checkPins(uses);
+		if (!report.errors.empty())
+		{
+			for (auto heater : newHeaters)
+			{
+				delete heater;
+			}
+			throw std::invalid_argument(safety::joinLines(report.errors));
+		}
+	}
+
 	// alte Pins in sicheren Zustand bringen und Liste tauschen (Aufrufer garantiert: kein Programm läuft)
 	for (auto const &heater : this->heaters)
 	{
@@ -1167,6 +1446,7 @@ void BrewEngine::readTempSensorSettings()
 		ESP_LOGE(TAG, "Stored sensor settings are invalid, ignoring them");
 		jTempSensors = json::array({});
 	}
+	bool migrateF = !this->settingsManager->Exists("compC") && this->temperatureScale == Fahrenheit && !jTempSensors.empty();
 
 	for (auto &el : jTempSensors.items())
 	{
@@ -1183,10 +1463,29 @@ void BrewEngine::readTempSensorSettings()
 		}
 
 		uint64_t sensorId = sensor->id;
+		if (migrateF)
+		{
+			// Kompensation gilt jetzt in °C (früher in der Anzeigeeinheit): Offset einmalig umrechnen
+			sensor->compensateAbsolute = safety::clampOffset(sensor->compensateAbsolute / 1.8f);
+		}
 
 		ESP_LOGI(TAG, "Sensor From Settings address: %016llX, ID:%llu", sensorId, sensorId);
 
 		this->sensors.insert_or_assign(sensorId, sensor);
+	}
+	if (!this->settingsManager->Exists("compC"))
+	{
+		if (migrateF)
+		{
+			json jSensors = json::array({});
+			for (auto const &[key, val] : this->sensors)
+			{
+				jSensors.push_back(val->to_json());
+			}
+			this->settingsManager->Write("tempsensors", json::to_msgpack(jSensors));
+			ESP_LOGW(TAG, "Sensor offsets converted from °F to K");
+		}
+		this->settingsManager->Write("compC", (uint8_t)1);
 	}
 }
 
@@ -1243,14 +1542,15 @@ void BrewEngine::saveTempSensorSettings(const json &jTempSensors)
 				}
 			}
 
+			// Grenzen: Offset ±10 K, Faktor 0,8-1,2 (Prüfung vor dem Speichern im Aufrufer)
 			if (!jSensor["compensateAbsolute"].is_null() && jSensor["compensateAbsolute"].is_number())
 			{
-				sensor->compensateAbsolute = (float)jSensor["compensateAbsolute"];
+				sensor->compensateAbsolute = safety::clampOffset((float)jSensor["compensateAbsolute"]);
 			}
 
 			if (!jSensor["compensateRelative"].is_null() && jSensor["compensateRelative"].is_number())
 			{
-				sensor->compensateRelative = (float)jSensor["compensateRelative"];
+				sensor->compensateRelative = safety::clampFactor((float)jSensor["compensateRelative"]);
 			}
 		}
 	}
@@ -1348,6 +1648,12 @@ void BrewEngine::initMqtt()
 void BrewEngine::initOneWire()
 {
 	ESP_LOGI(TAG, "initOneWire: Start");
+	if (this->oneWire_PIN <= GPIO_NUM_0)
+	{
+		ESP_LOGE(TAG, "1-Wire is disabled (pin configuration), no temperature readings");
+		this->obh = NULL;
+		return;
+	}
 
 	onewire_bus_config_t bus_config;
 	bus_config.bus_gpio_num = this->oneWire_PIN;
@@ -1480,15 +1786,19 @@ void BrewEngine::detectOnewireTemperatureSensors()
 	ESP_LOGI(TAG, "Searching done, %d DS18B20 device(s) known", this->sensors.size());
 }
 
-bool BrewEngine::start(string *error)
+bool BrewEngine::start(string *error, string *code, int startStep)
 {
 	std::lock_guard<std::recursive_mutex> lock(this->stateMutex);
-	auto fail = [&](const string &msg)
+	auto fail = [&](const char *c, const string &msg)
 	{
 		ESP_LOGE(TAG, "Start failed: %s", msg.c_str());
 		if (error)
 		{
 			*error = msg;
+		}
+		if (code)
+		{
+			*code = c;
 		}
 		return false;
 	};
@@ -1496,16 +1806,76 @@ bool BrewEngine::start(string *error)
 	// don't start if we are already running
 	if (this->controlRun)
 	{
-		return fail("A program is already running, stop it first");
+		return fail("ALREADY_RUNNING", "A program is already running, stop it first");
 	}
+	if (!this->configFault.empty())
+	{
+		return fail("CONFIG_FAULT", this->configFault);
+	}
+	if (!this->faultAcked)
+	{
+		// eine Schutzabschaltung muss bewusst zur Kenntnis genommen werden, bevor wieder geheizt wird
+		return fail("FAULT_UNACKED", "Acknowledge the last safety shutdown first: " + this->faultMessage);
+	}
+	if (!this->resumeInfo.is_null())
+	{
+		return fail("RESUME_PENDING", "An interrupted run can be resumed; resume or discard it first");
+	}
+	if (!this->temperatureValid())
+	{
+		return fail("NO_SENSOR", "No valid temperature reading");
+	}
+
+	bool withSchedule = !this->selectedMashScheduleName.empty();
+	std::unique_ptr<MashSchedule> schedule;
+	if (withSchedule)
+	{
+		auto pos = this->mashSchedules.find(this->selectedMashScheduleName);
+		if (pos == this->mashSchedules.end())
+		{
+			return fail("NOT_FOUND", "Schedule " + this->selectedMashScheduleName + " not found");
+		}
+		// Kopie: Bearbeiten/Löschen des Plans während des Laufs wirkt nicht auf den Lauf
+		schedule = std::make_unique<MashSchedule>();
+		schedule->from_json(pos->second->to_json());
+		schedule->sort_steps();
+		schedule->sort_notifications();
+		if (startStep < 0 || startStep >= (int)schedule->steps.size())
+		{
+			return fail("OUT_OF_RANGE", "startStep out of range");
+		}
+	}
+	else
+	{
+		// nur ein ausdrücklich gesetztes Ziel (SetTemp); targetTemperature kann vom letzten Lauf stammen
+		// (z. B. 100 °C nach dem Kochen) und würde sonst einen ungewollten Kochlauf starten
+		float target = this->overrideTargetTemperature.value_or(NAN);
+		if (!std::isfinite(target) || target <= 0)
+		{
+			// früher heizte ein Start ohne Sollwert gegen 0 °C (also gar nicht) und zeigte "läuft"
+			return fail("NO_TARGET", "Set a target temperature first");
+		}
+		this->targetTemperature = target;
+	}
+
+	// Protokoll eines Suds zusammenhalten (Maischen + Kochen); löschen, wenn es älter als 6 h ist
+	auto lastPoint = this->tempLog.last();
+	if (!lastPoint || (int64_t)time(0) - (int64_t)lastPoint->time > 6 * 3600)
+	{
+		this->tempLog.clear();
+		this->eventLog.clear();
+	}
+
 	this->paused = false;
 	this->faultMessage.clear();
-
+	this->faultCode.clear();
+	this->awaitingConfirm.reset();
 	this->inOverTime = false;
 	this->boostStatus = Off;
 	this->overrideTargetTemperature = std::nullopt;
-	// clear old temp log
-	this->tempLog.clear();
+	this->manualOverrideOutput = std::nullopt; // eine im Leerlauf gesetzte feste Leistung gilt nicht für den Lauf
+	this->heatWaitPump = false;
+	this->mashInConfirmed = false;
 
 	// also clear old steps
 	for (auto const &step : this->executionSteps)
@@ -1514,31 +1884,37 @@ bool BrewEngine::start(string *error)
 	}
 	this->executionSteps.clear();
 
-	bool withSchedule = false;
-	if (this->selectedMashScheduleName.empty() == false)
+	if (withSchedule)
 	{
-		this->loadSchedule();
-		if (this->executionSteps.empty())
+		this->runningSchedule = std::move(schedule);
+		if (!this->loadSchedule(startStep))
 		{
+			this->runningSchedule.reset();
 			// früher: controlLoop griff auf nicht vorhandene Schritte zu -> Absturz
-			return fail("Schedule " + this->selectedMashScheduleName + " could not be loaded");
+			return fail("INVALID", "Schedule " + this->selectedMashScheduleName + " could not be loaded");
 		}
 		this->currentMashStep = 1; // 0 is current temp, so we can start at 1
-		withSchedule = true;
 	}
 	else
 	{
+		this->runningSchedule.reset();
 		// if no schedule is selected, we set the boil flag based on temperature
 		this->boilRun = this->targetTemperature >= this->boilPointDisplay() - this->kelvinDisplay(2.0f);
 	}
 
 	this->extOwnsRun = false; // Lauf gehört der Weboberfläche bzw. dem Taster
+	this->runStartUs = esp_timer_get_time();
 	this->startControlTasks(withSchedule);
 	if (!this->controlRun)
 	{
-		return fail("Control tasks could not be started");
+		return fail("OTHER", "Control tasks could not be started");
 	}
 	this->statusText = "Running";
+	char buf[48];
+	snprintf(buf, sizeof(buf), "%.1f", this->targetTemperature);
+	this->logEvent("start", withSchedule ? "Started " + this->selectedMashScheduleName + (startStep > 0 ? " at step " + to_string(startStep + 1) : "")
+										 : "Started manual run, target " + string(buf));
+	this->saveRunState(true);
 	return true;
 }
 
@@ -1568,27 +1944,26 @@ void BrewEngine::startControlTasks(bool withSchedule)
 	spawn(&this->pidLoop, "pidloop_task", 8192, 5);
 	if (withSchedule)
 	{
-		spawn(&this->controlLoop, "controlloop_task", 6144, 5);
+		spawn(&this->controlLoop, "controlloop_task", 8192, 5);
 	}
 	if (!ok)
 	{
 		// früher lief z. B. der PID ohne Ablauf weiter; jetzt sauber abbrechen (Heap knapp?)
 		this->stopUnlocked();
 		this->faultMessage = "Control tasks could not be started (out of memory?)";
+		this->faultCode = "TASK_START";
 		this->statusText = "Fault";
 	}
 }
 
-void BrewEngine::loadSchedule()
+bool BrewEngine::loadSchedule(int startStep, int firstHoldSeconds, bool mashedIn)
 {
-	auto pos = this->mashSchedules.find(this->selectedMashScheduleName);
-
-	if (pos == this->mashSchedules.end())
+	auto schedule = this->runningSchedule.get();
+	if (!schedule || schedule->steps.empty())
 	{
-		ESP_LOGE(TAG, "Program with name: %s not found!", this->selectedMashScheduleName.c_str());
-		return;
+		ESP_LOGE(TAG, "No schedule to load");
+		return false;
 	}
-	auto schedule = pos->second;
 
 	if (this->stepInterval == 0)
 	{
@@ -1614,14 +1989,26 @@ void BrewEngine::loadSchedule()
 	execStep0->temperature = prevTemp;
 	execStep0->extendIfNeeded = false;
 	this->executionSteps.insert(std::make_pair(stepIndex, execStep0));
-
-	string iso_string = this->to_iso_8601(prevTime);
-	ESP_LOGI(TAG, "Time:%s, Temp:%f Extend:%d", iso_string.c_str(), prevTemp, execStep0->extendIfNeeded);
-
-	int extendNotifications = 0;
-
 	stepIndex++;
 
+	// Zeitachse des Plans ("nominal", Minuten ab Start, wie im Editor) und eingefügte Zeiten:
+	// Hinweise mit Bezug "start" liegen auf der nominalen Achse und verschieben sich nur um die
+	// Einfügungen, die VOR ihnen liegen. Früher verschob jede 1-min-Rampe (stepTime 0) alle Hinweise,
+	// auch die vor der Rampe, um 60 s.
+	std::vector<std::pair<double, int>> insertions; // (nominale Minute, Sekunden)
+	std::vector<double> nominalStart(schedule->steps.size(), 0);
+	{
+		double cursor = 0;
+		for (size_t i = 0; i < schedule->steps.size(); i++)
+		{
+			nominalStart[i] = cursor;
+			cursor += schedule->steps[i]->stepTime + schedule->steps[i]->time;
+		}
+	}
+	std::vector<system_clock::time_point> holdStart(schedule->steps.size(), prevTime);
+	std::vector<system_clock::time_point> holdEnd(schedule->steps.size(), prevTime);
+
+	float boilPoint = this->boilPointDisplay();
 	int mashStepIndex = -1;
 	auto annotate = [&](ExecutionStep *e, const MashStep *step, float fromTemp, bool hold)
 	{
@@ -1634,27 +2021,41 @@ void BrewEngine::loadSchedule()
 	for (auto const &step : schedule->steps)
 	{
 		mashStepIndex++;
+		if (mashStepIndex < startStep)
+		{
+			continue; // Start ab einer späteren Rast
+		}
+		bool first = mashStepIndex == startStep;
+		bool resumeHold = first && firstHoldSeconds >= 0;
+		// Neustart nach bestätigtem Einmaischen, aber vor der Haltezeit: nicht nochmals einmaischen
+		bool resumeMashedIn = first && mashedIn && !resumeHold;
+		bool boilStep = step->temperature >= boilPoint - this->kelvinDisplay(1.0f);
+		// Bestätigung beim Einmaischen: nicht nach einem Neustart in der Haltezeit (Malz ist schon drin)
+		bool confirmStart = step->waitForConfirm && !resumeHold && !resumeMashedIn;
+		float rampTarget = confirmStart && step->strikeTemp > 0 ? step->strikeTemp : step->temperature;
 		float stepStartTemp = prevTemp;
+		double nominalHere = nominalStart[mashStepIndex] - nominalStart[startStep];
 		// a step can actualy be 2 different executions, 1 step time that needs substeps calcualted, and one fixed
 
-		if (step->stepTime > 0 || step->extendStepTimeIfNeeded)
+		if (!resumeHold && (step->stepTime > 0 || step->extendStepTimeIfNeeded || confirmStart))
 		{
-
 			int stepTime = step->stepTime;
 
 			// when the users request step extended, we need a step so 0 isn't valid we default to 1 min
 			if (stepTime == 0)
 			{
 				stepTime = 1;
-				extendNotifications += 60;
+				insertions.emplace_back(nominalHere, 60);
 			}
 
 			auto stepEndTime = prevTime + minutes(stepTime);
+			// Boost nur in Maischrasten (beim Kochen regelt die Kochleistung)
+			bool boost = step->allowBoost && this->boostModeUntil > 0 && !boilStep;
 
 			int subStepsInStep;
 
 			// When boost mode is active we don't want substeps this only complicates things
-			if (step->allowBoost && this->boostModeUntil > 0)
+			if (boost)
 			{
 				subStepsInStep = 1;
 			}
@@ -1671,7 +2072,7 @@ void BrewEngine::loadSchedule()
 				}
 			}
 
-			float tempDiffPerStep = (step->temperature - prevTemp) / (float)subStepsInStep;
+			float tempDiffPerStep = (rampTarget - prevTemp) / (float)subStepsInStep;
 
 			float prevStepTemp = prevTemp;
 
@@ -1679,9 +2080,7 @@ void BrewEngine::loadSchedule()
 			{
 				system_clock::time_point executionStepTime = prevTime;
 				executionStepTime += seconds((j + 1) * stepInterval);
-				// der letzte Teilschritt endet immer genau am Rampenende; früher lag er bei Boost-Schritten
-				// und bei stepInterval > Rampendauer ein Intervall nach dem Start bzw. hinter dem Ende
-				// (Zeiten nicht monoton, Überzeit-Prüfung zur falschen Zeit)
+				// der letzte Teilschritt endet immer genau am Rampenende (Zeiten monoton)
 				if (j == subStepsInStep - 1 || executionStepTime > stepEndTime)
 				{
 					executionStepTime = stepEndTime;
@@ -1689,120 +2088,167 @@ void BrewEngine::loadSchedule()
 
 				float subStepTemp = prevTemp + (tempDiffPerStep * ((float)j + 1));
 
-				// insert the current as starting point
 				auto execStep = new ExecutionStep();
 				execStep->time = executionStepTime;
 				execStep->temperature = subStepTemp;
 				execStep->extendIfNeeded = false;
 				annotate(execStep, step, stepStartTemp, false);
+				execStep->cooling = rampTarget < stepStartTemp - 0.01f;
+				execStep->allowBoost = boost;
 
-				if (step->allowBoost && this->boostModeUntil > 0)
-				{
-					execStep->allowBoost = true;
-				}
-				else
-				{
-					execStep->allowBoost = false;
-				}
-
-				// set extend if needed on last step if configured
-				if (j == (subStepsInStep - 1) && step->extendStepTimeIfNeeded)
+				bool last = j == (subStepsInStep - 1);
+				// set extend if needed on last step if configured; vor einer Bestätigung muss das Ziel erreicht sein
+				if (last && (step->extendStepTimeIfNeeded || confirmStart))
 				{
 					execStep->extendIfNeeded = true;
 				}
+				if (last && confirmStart)
+				{
+					execStep->confirmAfter = true;
+					execStep->confirmKind = "start";
+				}
 
 				float diff = std::fabs(subStepTemp - prevStepTemp);
-				// ESP_LOGI(TAG, "Diff:%f, subStepTemp:%f prevStepTemp:%f", diff, subStepTemp, prevStepTemp);
 
 				// only insert if difference or if last step more then 1 degree
-				if (diff > 1 || (j == subStepsInStep - 1))
+				if (diff > 1 || last)
 				{
 					this->executionSteps.insert(std::make_pair(stepIndex, execStep));
 					prevStepTemp = execStep->temperature;
 					stepIndex++;
-
-					// Convert the time_point to an ISO 8601 string
-					string iso_string = this->to_iso_8601(executionStepTime);
-
-					ESP_LOGI(TAG, "Time:%s, Temp:%f Extend:%d", iso_string.c_str(), subStepTemp, execStep->extendIfNeeded);
+					ESP_LOGI(TAG, "Time:%s, Temp:%f Extend:%d", this->to_iso_8601(executionStepTime).c_str(), subStepTemp, execStep->extendIfNeeded);
 				}
 				else
 				{
-					delete execStep; // nicht übernommene Zwischenschritte freigeben (früher Speicherleck)
+					delete execStep; // nicht übernommene Zwischenschritte freigeben
 				}
 			}
 
 			prevTime = stepEndTime;
 			prevTemp = prevStepTemp;
+
+			if (confirmStart && step->strikeTemp > 0 && std::fabs(step->strikeTemp - step->temperature) > 0.05f)
+			{
+				// nach dem Einmaischen von der Einmaischtemperatur auf die Rasttemperatur (meist abkühlend)
+				auto settle = new ExecutionStep();
+				settle->time = prevTime + seconds(10);
+				settle->temperature = step->temperature;
+				settle->extendIfNeeded = true;
+				annotate(settle, step, rampTarget, false);
+				this->executionSteps.insert(std::make_pair(stepIndex++, settle));
+				insertions.emplace_back(nominalHere + step->stepTime, 10);
+				prevTime = settle->time;
+				prevTemp = step->temperature;
+			}
 		}
 		else
 		{
-			// we start in 10 seconds
+			// direkt auf die Temperatur (10 s), beim Fortsetzen mit Überzeit, falls sie gefallen ist
 			auto stepEndTime = prevTime + seconds(10);
 
-			// go directly to temp
 			auto execStep = new ExecutionStep();
 			execStep->time = stepEndTime;
 			execStep->temperature = (float)step->temperature;
-			execStep->extendIfNeeded = step->extendStepTimeIfNeeded;
+			execStep->extendIfNeeded = step->extendStepTimeIfNeeded || resumeHold || resumeMashedIn;
 			annotate(execStep, step, stepStartTemp, false);
 
 			this->executionSteps.insert(std::make_pair(stepIndex, execStep));
-
 			stepIndex++;
+			insertions.emplace_back(nominalHere, 10);
 
-			// Convert the time_point to an ISO 8601 string
-			string iso_string = this->to_iso_8601(prevTime);
-
-			ESP_LOGI(TAG, "Time:%s, Temp:%f Extend:%d", iso_string.c_str(), (float)step->temperature, execStep->extendIfNeeded);
+			ESP_LOGI(TAG, "Time:%s, Temp:%f Extend:%d", this->to_iso_8601(prevTime).c_str(), (float)step->temperature, execStep->extendIfNeeded);
 
 			prevTime = stepEndTime;
 			prevTemp = (float)step->temperature;
 		}
 
 		// for the hold time we just need add one point
-		auto holdEndTime = prevTime + minutes(step->time);
+		holdStart[mashStepIndex] = prevTime;
+		auto holdEndTime = resumeHold ? prevTime + seconds(firstHoldSeconds) : prevTime + minutes(step->time);
 
 		auto holdStep = new ExecutionStep();
 		holdStep->time = holdEndTime;
 		holdStep->temperature = (float)step->temperature;
 		holdStep->extendIfNeeded = false;
 		annotate(holdStep, step, step->temperature, true);
+		if (step->confirmAtEnd)
+		{
+			holdStep->confirmAfter = true;
+			holdStep->confirmKind = "end";
+		}
 
 		this->executionSteps.insert(std::make_pair(stepIndex, holdStep));
 		stepIndex++;
+		holdEnd[mashStepIndex] = holdEndTime;
 
 		prevTime = holdEndTime;
-		prevTemp = step->temperature; // is normaly the same but this could change in futrure
+		prevTemp = step->temperature;
 
-		string iso_string2 = this->to_iso_8601(holdEndTime);
-		ESP_LOGI(TAG, "Hold Time:%s, Temp:%f ", iso_string2.c_str(), (float)step->temperature);
+		ESP_LOGI(TAG, "Hold Time:%s, Temp:%f ", this->to_iso_8601(holdEndTime).c_str(), (float)step->temperature);
 	}
 
-	// also add notifications
+	// Hinweise
 	for (auto const &notification : this->notifications)
 	{
 		delete notification;
 	}
 	this->notifications.clear();
 
+	double startNominal = nominalStart[startStep];
+	int sourceIndex = 0;
 	for (auto const &notification : schedule->notifications)
 	{
-		auto notificationTime = execStep0->time + minutes(notification->timeFromStart) + seconds(extendNotifications);
+		auto n = new Notification();
+		n->name = notification->name;
+		n->message = notification->message;
+		n->timeFromStart = notification->timeFromStart;
+		n->buzzer = notification->buzzer; // früher nicht übernommen -> Summer immer an
+		n->ref = notification->ref;
+		n->stepIndex = notification->stepIndex;
+		n->sourceIndex = sourceIndex++;
 
-		// copy notification to new map
-		auto newNotification = new Notification();
-		newNotification->name = notification->name;
-		newNotification->message = notification->message;
-		newNotification->timeFromStart = notification->timeFromStart + (extendNotifications / 60); // in minutes
-		newNotification->timePoint = notificationTime;
-		newNotification->buzzer = notification->buzzer; // früher nicht übernommen -> Summer immer an
-
-		this->notifications.push_back(newNotification);
+		if (n->ref == "start")
+		{
+			double nominal = notification->timeFromStart - startNominal;
+			if (nominal < 0)
+			{
+				n->done = true; // gehört zu übersprungenen Rasten
+			}
+			int inserted = 0;
+			for (auto &[at, secs] : insertions)
+			{
+				if (at <= nominal + 1e-6)
+				{
+					inserted += secs;
+				}
+			}
+			n->timePoint = execStep0->time + seconds((int64_t)std::llround(std::max(0.0, nominal) * 60) + inserted);
+		}
+		else
+		{
+			int idx = std::clamp(n->stepIndex, 0, (int)schedule->steps.size() - 1);
+			if (idx < startStep)
+			{
+				n->done = true;
+				n->timePoint = execStep0->time;
+			}
+			else if (n->ref == "stepStart")
+			{
+				n->timePoint = holdStart[idx] + minutes(n->timeFromStart);
+			}
+			else
+			{
+				n->timePoint = std::max(holdStart[idx], holdEnd[idx] - minutes(n->timeFromStart));
+			}
+		}
+		this->notifications.push_back(n);
 	}
+	std::stable_sort(this->notifications.begin(), this->notifications.end(), [](Notification *a, Notification *b)
+					 { return a->timePoint < b->timePoint; });
 
 	// increate version so client can follow changes
 	this->runningVersion++;
+	return this->executionSteps.size() > 1;
 }
 
 void BrewEngine::recalculateScheduleAfterOverTime()
@@ -1878,16 +2324,386 @@ void BrewEngine::stopUnlocked(bool latchExternal)
 		this->extStopRequest = true;
 		ESP_LOGW(TAG, "External control blocked until the app switches heating off");
 	}
-	this->extOwnsRun = false;
-	this->paused = false;
+	// zuerst abschalten, dann alles andere (Protokoll, NVS)
 	this->controlRun = false;
 	++this->controlGeneration; // laufende Tasks dieser Runde beenden sich
+	this->pidOutput = 0;
+	this->allHeatersOff(); // sofort, nicht erst nach dem nächsten outputLoop-Durchlauf
+
+	bool wasOwnedByApp = this->extOwnsRun;
+	this->extOwnsRun = false;
+	this->paused = false;
 	this->boostStatus = Off;
 	this->inOverTime = false;
 	this->manualOverrideOutput = std::nullopt; // Override nicht in den nächsten Lauf übernehmen
+	this->awaitingConfirm.reset();
+	this->heatWaitPump = false;
 	this->statusText = "Idle";
-	this->pidOutput = 0;
-	this->allHeatersOff(); // sofort, nicht erst nach dem nächsten outputLoop-Durchlauf
+	if (!wasOwnedByApp)
+	{
+		this->clearRunState(); // bewusst beendet: nichts fortzusetzen
+	}
+}
+
+void BrewEngine::safetyStop(const string &code, const string &message, const char *status)
+{
+	ESP_LOGE(TAG, "Safety shutdown %s: %s", code.c_str(), message.c_str());
+	this->stopUnlocked();
+	if (this->stirRun)
+	{
+		// Pumpe nicht trocken weiterlaufen lassen (Trockenlauf, Fühler außerhalb ...)
+		this->stopStir();
+		this->extStirOwned = false;
+	}
+	this->faultMessage = message;
+	this->faultCode = code;
+	this->faultAcked = false;
+	this->statusText = status;
+	this->logEvent("fault", code + ": " + message);
+	this->raiseEvent("fault", code, message, true, 3);
+}
+
+void BrewEngine::logEvent(const string &type, const string &text)
+{
+	this->eventLog.add((uint32_t)time(0), type, text);
+	this->logRemote(text);
+}
+
+uint32_t BrewEngine::raiseEvent(const string &kind, const string &name, const string &message, bool buzzer, uint8_t beeps)
+{
+	uint32_t seq = this->notifyLog.push(kind, name, message, (uint32_t)time(0), buzzer);
+	if (buzzer)
+	{
+		this->Beep(beeps);
+		this->lastRepeatBeepUs = esp_timer_get_time();
+	}
+	return seq;
+}
+
+void BrewEngine::repeatAlarm(int64_t nowUs)
+{
+	// Unquittierte Hinweise/Alarme alle 30 s wiederholen (höchstens 20 min lang). Früher piepte ein
+	// Hinweis genau einmal; wer gerade nicht am Kessel stand, verpasste die Hopfengabe.
+	auto open = this->notifyLog.oldestOpen(true);
+	if (!open || nowUs - this->lastRepeatBeepUs < 30LL * 1000000)
+	{
+		return;
+	}
+	if ((int64_t)time(0) - (int64_t)open->time > 20 * 60)
+	{
+		return;
+	}
+	this->lastRepeatBeepUs = nowUs;
+	this->Beep(open->kind == "fault" ? 3 : (open->kind == "notification" ? 1 : 2));
+}
+
+void BrewEngine::fireNotification(Notification *notification)
+{
+	if (notification->done)
+	{
+		return;
+	}
+	notification->done = true;
+	ESP_LOGI(TAG, "Notify %s", notification->name.c_str());
+	this->logEvent("notification", notification->name + (notification->message.empty() ? "" : ": " + notification->message));
+	this->raiseEvent("notification", notification->name, notification->message, notification->buzzer, 1);
+}
+
+bool BrewEngine::confirm(std::optional<uint32_t> seq)
+{
+	if (!this->awaitingConfirm.has_value() || (seq.has_value() && seq.value() != this->awaitingConfirm->seq))
+	{
+		return false;
+	}
+	auto pos = this->executionSteps.find(this->currentMashStep);
+	if (pos != this->executionSteps.end())
+	{
+		pos->second->confirmAfter = false; // der nächste Takt geht weiter
+		if (pos->second->confirmKind == "start")
+		{
+			// Malz ist drin, die Maische liegt jetzt unter der Einmaischtemperatur: dieser Schritt darf
+			// nicht in die Überzeit gehen (sonst heizt er die Maische zurück auf strikeTemp)
+			pos->second->extendIfNeeded = false;
+			this->mashInConfirmed = true;
+		}
+		this->inOverTime = false;
+	}
+	this->notifyLog.ackOne(this->awaitingConfirm->seq);
+	this->logEvent("confirm", "Confirmed: " + this->awaitingConfirm->name);
+	this->awaitingConfirm.reset();
+	this->resetPitTime = true;
+	this->runningVersion++;
+	this->saveRunState(true);
+	return true;
+}
+
+void BrewEngine::applyStepPump(const string &pump)
+{
+	if (!this->stir_PIN || pump == "keep")
+	{
+		return;
+	}
+	if (pump == "on")
+	{
+		this->startStir(json{{"max", 60}, {"intervalStart", 0}, {"intervalStop", 60}});
+	}
+	else if (pump == "off" && this->stirRun)
+	{
+		this->stopStir();
+	}
+	this->extStirOwned = false;
+}
+
+float BrewEngine::expectedRateKPerMin()
+{
+	if (this->kettleVolumeL == 0)
+	{
+		return NAN;
+	}
+	uint32_t watts = 0;
+	for (auto const &heater : this->heaters)
+	{
+		if (heater->useForMash && heater->pinNr != GPIO_NUM_0)
+		{
+			watts += heater->watt;
+		}
+	}
+	// Wasser 4186 J/(kg K), ~85 % Wirkungsgrad (Verluste, Kessel), Malz ignoriert (konservativ höher)
+	return watts * 60.0f * 0.85f / (4186.0f * this->kettleVolumeL);
+}
+
+// ---------------------------------------------------------------- Fortsetzen nach Neustart
+// Während eines Laufs wird alle 60 s (und bei jedem Rastwechsel) ein kleiner Datensatz ins NVS
+// geschrieben. Nach Stromausfall, Watchdog oder Absturz meldet das Gerät "Resumable" und heizt NICHT
+// von selbst; der Brauer entscheidet (ResumeRun / DiscardRun). Bewusstes Stoppen löscht den Datensatz.
+void BrewEngine::saveRunState(bool force)
+{
+	if (!this->controlRun || this->extOwnsRun)
+	{
+		return;
+	}
+	int64_t nowUs = esp_timer_get_time();
+	if (!force && nowUs - this->lastRunSaveUs < 60LL * 1000000)
+	{
+		return;
+	}
+	this->lastRunSaveUs = nowUs;
+
+	auto now = std::chrono::system_clock::now();
+	json rec;
+	rec["v"] = 1;
+	rec["unit"] = (int)this->temperatureScale;
+	rec["savedAt"] = (int64_t)time(0);
+	rec["boil"] = this->boilRun;
+	if (this->runningSchedule)
+	{
+		rec["name"] = this->selectedMashScheduleName;
+		rec["schedule"] = this->runningSchedule->to_json();
+		auto pos = this->executionSteps.find(this->currentMashStep);
+		if (pos == this->executionSteps.end())
+		{
+			return;
+		}
+		int mashStep = std::max(0, pos->second->mashStepIndex);
+		auto last = pos;
+		for (auto it = pos; it != this->executionSteps.end() && it->second->mashStepIndex == mashStep; ++it)
+		{
+			last = it;
+		}
+		bool hold = pos->second->hold && !this->inOverTime;
+		rec["stepIndex"] = mashStep;
+		rec["stepName"] = pos->second->name;
+		rec["hold"] = hold;
+		rec["mashedIn"] = this->mashInConfirmed && !hold;
+		rec["remaining"] = hold ? std::max<int64_t>(0, chrono::duration_cast<chrono::seconds>(last->second->time - now).count()) : (int64_t)0;
+		json notif = json::array();
+		for (auto &n : this->notifications)
+		{
+			int64_t r = n->done ? -1 : std::max<int64_t>(0, chrono::duration_cast<chrono::seconds>(n->timePoint - now).count());
+			notif.push_back(json::array({n->sourceIndex, r}));
+		}
+		rec["notif"] = notif;
+	}
+	else
+	{
+		rec["manualTarget"] = this->targetTemperature;
+	}
+	this->settingsManager->Write("runState", json::to_msgpack(rec));
+}
+
+void BrewEngine::clearRunState()
+{
+	this->resumeInfo = nullptr;
+	if (this->settingsManager->Exists("runState"))
+	{
+		this->settingsManager->Erase("runState");
+	}
+}
+
+void BrewEngine::readRunState()
+{
+	this->resumeInfo = nullptr;
+	if (!this->settingsManager->Exists("runState"))
+	{
+		return;
+	}
+	json rec = json::from_msgpack(this->settingsManager->Read("runState", vector<uint8_t>{}), true, false);
+	bool valid = rec.is_object() && rec.value("v", 0) == 1 && rec.value("unit", -1) == (int)this->temperatureScale;
+	if (valid && rec.contains("schedule"))
+	{
+		try
+		{
+			MashSchedule check;
+			check.from_json(rec["schedule"]);
+			int idx = rec.value("stepIndex", -1);
+			valid = idx >= 0 && idx < (int)check.steps.size() && this->validateSchedule(&check).empty();
+		}
+		catch (const std::exception &e)
+		{
+			valid = false;
+		}
+	}
+	else if (valid)
+	{
+		valid = rec.contains("manualTarget") && rec["manualTarget"].is_number() && rec["manualTarget"].get<double>() > 0;
+	}
+	if (!valid)
+	{
+		ESP_LOGW(TAG, "Discarding invalid saved run");
+		this->settingsManager->Erase("runState");
+		return;
+	}
+	this->resumeInfo = rec;
+	this->statusText = "Resumable";
+	ESP_LOGW(TAG, "Interrupted run found (reset reason %s); waiting for ResumeRun or DiscardRun", this->resetReason.c_str());
+}
+
+bool BrewEngine::resumeRun(string *error, string *code)
+{
+	auto fail = [&](const char *c, const string &msg)
+	{
+		if (error)
+			*error = msg;
+		if (code)
+			*code = c;
+		return false;
+	};
+	if (this->resumeInfo.is_null())
+	{
+		return fail("INVALID", "Nothing to resume");
+	}
+	if (this->controlRun)
+	{
+		return fail("ALREADY_RUNNING", "A program is already running");
+	}
+	if (!this->configFault.empty())
+	{
+		return fail("CONFIG_FAULT", this->configFault);
+	}
+	if (!this->faultAcked)
+	{
+		return fail("FAULT_UNACKED", "Acknowledge the last safety shutdown first");
+	}
+	if (!this->temperatureValid())
+	{
+		return fail("NO_SENSOR", "No valid temperature reading");
+	}
+	json rec = this->resumeInfo;
+	if (rec.value("unit", -1) != (int)this->temperatureScale)
+	{
+		// alle Temperaturen des Laufs sind in der damaligen Einheit gespeichert
+		return fail("INVALID", "The temperature scale was changed since the run was saved; switch it back or discard the run");
+	}
+
+	this->paused = false;
+	this->faultMessage.clear();
+	this->faultCode.clear();
+	this->awaitingConfirm.reset();
+	this->inOverTime = false;
+	this->boostStatus = Off;
+	this->overrideTargetTemperature = std::nullopt;
+	this->manualOverrideOutput = std::nullopt;
+	this->heatWaitPump = false;
+	this->mashInConfirmed = rec.value("mashedIn", false);
+	for (auto const &step : this->executionSteps)
+	{
+		delete step.second;
+	}
+	this->executionSteps.clear();
+
+	bool withSchedule = rec.contains("schedule");
+	if (withSchedule)
+	{
+		auto schedule = std::make_unique<MashSchedule>();
+		schedule->from_json(rec["schedule"]);
+		schedule->sort_steps();
+		schedule->sort_notifications();
+		this->runningSchedule = std::move(schedule);
+		this->selectedMashScheduleName = rec.value("name", this->runningSchedule->name);
+		bool hold = rec.value("hold", false);
+		int remaining = (int)std::max<int64_t>(0, rec.value("remaining", (int64_t)0));
+		if (!this->loadSchedule(rec["stepIndex"].get<int>(), hold ? remaining : -1, rec.value("mashedIn", false)))
+		{
+			this->runningSchedule.reset();
+			return fail("INVALID", "Saved schedule could not be loaded");
+		}
+		// Hinweise: erledigte bleiben erledigt, offene mit ihrer Restzeit zum Zeitpunkt des Speicherns
+		auto now = std::chrono::system_clock::now();
+		if (rec.contains("notif") && rec["notif"].is_array())
+		{
+			for (auto &entry : rec["notif"])
+			{
+				if (!entry.is_array() || entry.size() != 2)
+				{
+					continue;
+				}
+				int src = entry[0].get<int>();
+				int64_t r = entry[1].get<int64_t>();
+				for (auto &n : this->notifications)
+				{
+					if (n->sourceIndex == src)
+					{
+						n->done = r < 0;
+						// Neustart in der Aufheizphase: die Rast beginnt neu, Hinweise mit Bezug auf eine Rast
+						// (stepStart/stepEnd) liegen auf der neu berechneten Zeitachse richtig. Sonst (Haltezeit,
+						// Bezug Programmstart) gilt die gespeicherte Restzeit.
+						bool keepComputed = !hold && n->ref != "start";
+						if (r >= 0 && !keepComputed)
+						{
+							n->timePoint = now + seconds(r);
+						}
+					}
+				}
+			}
+			std::stable_sort(this->notifications.begin(), this->notifications.end(), [](Notification *a, Notification *b)
+							 { return a->timePoint < b->timePoint; });
+		}
+		this->currentMashStep = 1;
+	}
+	else
+	{
+		this->runningSchedule.reset();
+		this->selectedMashScheduleName.clear();
+		this->targetTemperature = rec["manualTarget"].get<float>();
+		this->boilRun = rec.value("boil", false);
+	}
+
+	this->extOwnsRun = false;
+	this->runStartUs = esp_timer_get_time();
+	this->startControlTasks(withSchedule);
+	if (!this->controlRun)
+	{
+		// gespeicherten Lauf behalten (stopUnlocked hätte ihn gelöscht): erneut schreiben
+		this->settingsManager->Write("runState", json::to_msgpack(rec));
+		this->resumeInfo = rec;
+		this->statusText = "Resumable";
+		return fail("OTHER", "Control tasks could not be started");
+	}
+	this->resumeInfo = nullptr;
+	this->statusText = "Running";
+	this->logEvent("resume", "Resumed after restart (" + this->resetReason + ")");
+	this->saveRunState(true);
+	return true;
 }
 
 void BrewEngine::allHeatersOff()
@@ -1990,6 +2806,7 @@ void BrewEngine::stopStir()
 
 	// stop at once
 	gpio_set_level(this->stir_PIN, this->gpioLow);
+	this->stirOutputOn = false;
 
 	this->stirStatusText = "Idle";
 }
@@ -2017,6 +2834,7 @@ void BrewEngine::stirLoop(void *arg)
 			{
 				// always on, just set high and wait for end
 				gpio_set_level(instance->stir_PIN, instance->gpioHigh);
+				instance->stirOutputOn = true;
 			}
 			else
 			{
@@ -2026,7 +2844,9 @@ void BrewEngine::stirLoop(void *arg)
 				auto stopStirTime = instance->stirStartCycle + minutes(instance->stirIntervalStop);
 				auto cycleEnd = instance->stirStartCycle + minutes(instance->stirTimeSpan);
 
-				gpio_set_level(instance->stir_PIN, (now >= startStirTime && now <= stopStirTime) ? instance->gpioHigh : instance->gpioLow);
+				bool on = now >= startStirTime && now <= stopStirTime;
+				gpio_set_level(instance->stir_PIN, on ? instance->gpioHigh : instance->gpioLow);
+				instance->stirOutputOn = on;
 
 				// start next cycle (ganze Zyklen überspringen, falls die Uhr gesprungen ist)
 				if (now >= cycleEnd && instance->stirTimeSpan > 0)
@@ -2048,6 +2868,7 @@ void BrewEngine::stirLoop(void *arg)
 		if (!instance->stirRun)
 		{
 			gpio_set_level(instance->stir_PIN, instance->gpioLow);
+			instance->stirOutputOn = false;
 		}
 	}
 
@@ -2058,17 +2879,24 @@ void BrewEngine::readLoop(void *arg)
 {
 	BrewEngine *instance = (BrewEngine *)arg;
 
-	int it = 0;
 	uint32_t cycle = 0;
+	auto lastSystem = std::chrono::system_clock::now();
+	auto lastSteady = std::chrono::steady_clock::now();
+
+	// Task-Watchdog: hängt die Messung (1-Wire, Lock), startet das Gerät neu statt blind weiterzuheizen
+	esp_task_wdt_add(NULL);
 
 	while (instance->run)
 	{
 		instance->noteStack("read");
-		vTaskDelay(pdMS_TO_TICKS(1000));
+		esp_task_wdt_reset();
+		vTaskDelay(pdMS_TO_TICKS(200));
 		cycle++;
 
 		int nrOfSensors = 0;
 		float sum = 0.0;
+		float maxC = NAN, minC = NAN;
+		bool controlFailed = false; // ein Steuerfühler lieferte in diesem Durchlauf keinen gültigen Wert
 		std::vector<std::pair<uint64_t, float>> shownTemps;
 		std::vector<uint64_t> lostSensors;
 
@@ -2076,41 +2904,52 @@ void BrewEngine::readLoop(void *arg)
 			// Bus und Sensorliste exklusiv; Zustand wird danach unter stateMutex aktualisiert
 			std::lock_guard<std::recursive_mutex> sensorLock(instance->sensorMutex);
 
+			// Wandlung aller Fühler gleichzeitig starten (Skip ROM + Convert T): eine Wartezeit von
+			// 800 ms statt 800 ms je Fühler. Früher dauerte ein Messzyklus mit 3 Fühlern ~3,5 s.
+			bool converted = false;
+			if (instance->obh && !instance->sensors.empty())
+			{
+				esp_err_t err = onewire_bus_reset(instance->obh);
+				if (err == ESP_OK)
+				{
+					const uint8_t convertAll[] = {0xCC, 0x44};
+					err = onewire_bus_write_bytes(instance->obh, convertAll, sizeof(convertAll));
+				}
+				if (err == ESP_OK)
+				{
+					converted = true;
+					vTaskDelay(pdMS_TO_TICKS(800)); // 12 bit
+				}
+				esp_task_wdt_reset();
+			}
+
 			for (auto &[key, sensor] : instance->sensors)
 			{
 				if (!sensor->handle)
 				{
-					continue;
+					continue; // beim Booten nicht gefunden
 				}
-				// getrennte Sensoren alle 30 s erneut versuchen (früher für immer deaktiviert)
-				if (!sensor->connected && (cycle % 30) != 0)
+				// getrennte Fühler etwa alle 3 s erneut versuchen
+				if (!sensor->connected && (cycle % 3) != 0)
 				{
+					controlFailed |= sensor->useForControl;
 					continue;
 				}
 
-				float temperature = NAN;
-				esp_err_t err = ds18b20_trigger_temperature_conversion(sensor->handle);
-				if (err == ESP_OK)
+				float raw = NAN;
+				esp_err_t err = converted ? ds18b20_get_temperature(sensor->handle, &raw) : ESP_ERR_INVALID_STATE;
+				// 85 °C (Einschaltwert), 0 °C (Null-Scratchpad mit gültiger CRC), -127, Sprünge
+				if (err == ESP_OK && !sensor->filter.accept(raw))
 				{
-					err = ds18b20_get_temperature(sensor->handle, &temperature);
-				}
-
-				if (err == ESP_OK)
-				{
-					// 85 °C ist der Einschaltwert des DS18B20 (keine Wandlung erfolgt). Verglichen wird mit dem
-					// letzten Rohwert (früher mit dem kompensierten Wert -> Offset konnte den Filter aushebeln).
-					// Ein zweites 85 in Folge ist echt.
-					bool powerOnValue = temperature == 85.0f && !(fabsf(sensor->lastRawC - 85.0f) <= 5.0f);
-					sensor->lastRawC = temperature;
-					if (!std::isfinite(temperature) || temperature < -55 || temperature > 125 || powerOnValue)
-					{
-						err = ESP_ERR_INVALID_RESPONSE;
-					}
+					err = ESP_ERR_INVALID_RESPONSE;
 				}
 
 				if (err != ESP_OK)
 				{
-					// einzelne Fehler tolerieren, nach 3 in Folge als getrennt markieren
+					// Ein Fehllesen eines Steuerfühlers verfälscht sonst den Mittelwert (anderer Fühler
+					// allein, z. B. am Boden): in diesem Durchlauf keinen neuen Mittelwert bilden.
+					controlFailed |= sensor->useForControl;
+					// nach 3 Fehlern in Folge als getrennt markieren
 					if (sensor->connected && ++sensor->failCount >= 3)
 					{
 						ESP_LOGW(TAG, "Error Reading from [%llu], disabling sensor!", key);
@@ -2127,27 +2966,18 @@ void BrewEngine::readLoop(void *arg)
 					sensor->connected = true;
 				}
 				sensor->failCount = 0;
+				sensor->lastRawC = raw;
 
-				// conversion needed
-				if (instance->temperatureScale == Fahrenheit)
-				{
-					temperature = (temperature * 1.8) + 32;
-				}
-
-				// apply compensation
-				if (sensor->compensateAbsolute != 0)
-				{
-					temperature = temperature + sensor->compensateAbsolute;
-				}
-				if (sensor->compensateRelative != 0 && sensor->compensateRelative != 1)
-				{
-					temperature = temperature * sensor->compensateRelative;
-				}
+				// Kompensation in °C (früher in der Anzeigeeinheit: derselbe Offset wirkte in °F anders)
+				float c = safety::compensate(raw, sensor->compensateAbsolute, sensor->compensateRelative);
+				float temperature = instance->temperatureScale == Fahrenheit ? c * 1.8f + 32 : c;
 
 				if (sensor->useForControl)
 				{
 					sum += temperature;
 					nrOfSensors++;
+					maxC = std::isfinite(maxC) ? std::max(maxC, c) : c;
+					minC = std::isfinite(minC) ? std::min(minC, c) : c;
 				}
 
 				sensor->lastTemp = temperature;
@@ -2159,109 +2989,158 @@ void BrewEngine::readLoop(void *arg)
 				}
 			}
 		}
+		esp_task_wdt_reset();
 
-		std::lock_guard<std::recursive_mutex> lock(instance->stateMutex);
+		{
+			std::lock_guard<std::recursive_mutex> lock(instance->stateMutex);
+			int64_t nowUs = esp_timer_get_time();
 
-		for (auto &[key, temp] : shownTemps)
-		{
-			instance->currentTemperatures.insert_or_assign(key, temp);
-		}
-		for (auto key : lostSensors)
-		{
-			instance->currentTemperatures.erase(key);
-		}
-
-		// Ohne gültigen Steuersensor bleibt der letzte Wert stehen, wird aber nach 10 s ungültig
-		// (früher 0/0 = NaN -> PID vergiftet, Heizung u. U. dauerhaft an)
-		if (nrOfSensors > 0)
-		{
-			float avg = sum / nrOfSensors;
-			ESP_LOGD(TAG, "Avg Temperature: %.2f°", avg);
-			instance->temperature = avg;
-			instance->lastValidTemperatureUs = esp_timer_get_time();
-		}
-
-		bool fault = !instance->temperatureValid();
-		if (fault != instance->sensorFault)
-		{
-			instance->sensorFault = fault;
-			if (fault)
+			for (auto &[key, temp] : shownTemps)
 			{
-				ESP_LOGE(TAG, "No valid temperature reading, heating is disabled!");
-				instance->logRemote("Sensor fault: heating disabled");
-				if (instance->controlRun)
+				instance->currentTemperatures.insert_or_assign(key, temp);
+			}
+			for (auto key : lostSensors)
+			{
+				instance->currentTemperatures.erase(key);
+				instance->logEvent("sensor", "Sensor " + to_string(key) + " lost");
+			}
+
+			// Mittelwert nur, wenn ALLE Steuerfühler gültig gelesen wurden. Ohne gültigen Wert bleibt
+			// der letzte stehen, wird aber nach 10 s ungültig (Heizung aus, Plan hält an).
+			if (nrOfSensors > 0 && !controlFailed)
+			{
+				instance->temperature = sum / nrOfSensors;
+				instance->lastValidTemperatureUs = nowUs;
+				instance->maxControlTempC = maxC;
+			}
+			else if (!instance->temperatureValid())
+			{
+				instance->maxControlTempC = NAN;
+			}
+
+			bool fault = !instance->temperatureValid();
+			if (fault != instance->sensorFault)
+			{
+				instance->sensorFault = fault;
+				if (fault)
 				{
-					instance->Beep(3); // früher stumm: der Plan lief ohne Heizung weiter
+					ESP_LOGE(TAG, "No valid temperature reading, heating is disabled!");
+					instance->logEvent("sensor", "Sensor fault: heating disabled, schedule on hold");
+					if (instance->controlRun)
+					{
+						instance->raiseEvent("notification", "Sensor fault", "No valid temperature reading: heating is off and the schedule is on hold", true, 3);
+					}
+				}
+				else
+				{
+					ESP_LOGI(TAG, "Temperature reading recovered");
+					instance->logEvent("sensor", "Temperature reading recovered");
+				}
+			}
+
+			if (instance->controlRun)
+			{
+				// Steuerfühler weichen dauerhaft stark voneinander ab: einer liegt vermutlich außerhalb
+				// des Kessels oder am Heizelement
+				float spread = (nrOfSensors >= 2 && !controlFailed) ? maxC - minC : NAN;
+				if (instance->spreadMonitor.check(nowUs, spread))
+				{
+					char buf[96];
+					snprintf(buf, sizeof(buf), "Control sensors differ by %.1f K for more than 2 min", spread);
+					instance->safetyStop("SENSOR_SPREAD", buf);
+				}
+
+				// Übertemperatur am HÖCHSTEN Steuerfühler (früher Mittelwert: ein Fühler am trockenen
+				// Heizelement wurde vom zweiten im Wasser verdeckt), Grenze Siedepunkt + 8 K
+				float limit = safety::overTemperatureLimitC(instance->activeBoilTempC());
+				if (instance->controlRun && std::isfinite(instance->maxControlTempC) && instance->maxControlTempC > limit)
+				{
+					char buf[96];
+					snprintf(buf, sizeof(buf), "Overtemperature %.1f °C (limit %.1f °C)", instance->maxControlTempC, limit);
+					instance->safetyStop("OVERTEMP", buf, "Overtemperature");
+				}
+
+				// Läufe ohne Plan (manuell, App) haben kein natürliches Ende
+				if (instance->controlRun && instance->executionSteps.empty() &&
+					nowUs - instance->runStartUs > (int64_t)instance->maxRunHours * 3600 * 1000000)
+				{
+					instance->safetyStop("MAX_RUN_TIME", "Run without schedule exceeded " + to_string(instance->maxRunHours) + " h");
 				}
 			}
 			else
 			{
-				ESP_LOGI(TAG, "Temperature reading recovered");
+				instance->spreadMonitor.reset();
 			}
-		}
 
-		// Übertemperaturschutz
-		float tempC = instance->GetTemperatureC();
-		if (std::isfinite(tempC) && tempC > instance->maxSafeTemperatureC && instance->controlRun)
-		{
-			ESP_LOGE(TAG, "Overtemperature %.1f°C, stopping!", tempC);
-			instance->logRemote("Overtemperature: stopped");
-			instance->stopUnlocked();
-			instance->statusText = "Overtemperature";
-			instance->faultMessage = "Overtemperature";
-			instance->Beep(3);
-		}
-
-		// when controlrun is true we need to keep out data
-		if (instance->controlRun && nrOfSensors > 0)
-		{
-			float avg = instance->temperature;
-			// we don't have that much ram so we log only every 5 cycles
-
-			it++;
-			if (it > 5)
+			// Uhrsprung (erste SNTP-Synchronisation): Protokolle mitverschieben
+			auto sysNow = std::chrono::system_clock::now();
+			auto steadyNow = std::chrono::steady_clock::now();
+			auto jump = chrono::duration_cast<chrono::seconds>((sysNow - lastSystem) - (steadyNow - lastSteady)).count();
+			if (jump > 5 || jump < -5)
 			{
-				it = 0;
-				int lastTemp = 0;
+				instance->tempLog.shift(jump);
+				instance->eventLog.shift(jump);
+				instance->notifyLog.shift(jump);
+			}
+			lastSystem = sysNow;
+			lastSteady = steadyNow;
 
-				if (!instance->tempLog.empty())
+			// Verlauf: bei Änderung >= 0,2 K oder spätestens nach 60 s, höchstens alle 10 s
+			if (instance->controlRun && instance->temperatureValid())
+			{
+				int64_t since = nowUs - instance->lastLogPointUs;
+				bool changed = !std::isfinite(instance->lastLogPointTemp) ||
+							   std::fabs(instance->temperature - instance->lastLogPointTemp) >= instance->kelvinDisplay(0.2f);
+				if (instance->lastLogPointUs == 0 || (since >= 10LL * 1000000 && (changed || since >= 60LL * 1000000)))
 				{
-					auto lastValue = instance->tempLog.rbegin();
-					lastTemp = lastValue->second;
+					instance->tempLog.add((uint32_t)time(0), instance->temperature);
+					instance->lastLogPointUs = nowUs;
+					instance->lastLogPointTemp = instance->temperature;
 				}
 
-				if (lastTemp != (int)avg)
+				if (instance->mqttEnabled && (cycle % 5) == 0)
 				{
-					time_t current_raw_time = time(0);
-					instance->tempLog.insert(std::make_pair(current_raw_time, (int)avg));
-
-					// Obergrenze, damit lange Läufe den Heap nicht aufbrauchen
-					while (instance->tempLog.size() > 2000)
+					json jPayload;
+					jPayload["time"] = to_iso_8601(std::chrono::system_clock::now());
+					jPayload["temp"] = std::round(instance->temperature * 10) / 10.0;
+					jPayload["target"] = instance->targetTemperature;
+					jPayload["output"] = instance->pidOutput;
+					std::lock_guard<std::mutex> mqttLock(instance->mqttMutex);
+					if (instance->mqttQueue.size() < 30)
 					{
-						instance->tempLog.erase(instance->tempLog.begin());
+						instance->mqttQueue.emplace_back(instance->mqttTopic, jPayload.dump(-1, ' ', false, json::error_handler_t::replace));
 					}
-
-					ESP_LOGD(TAG, "Logging: %d°", (int)avg);
 				}
 			}
 
-			if (instance->mqttEnabled)
-			{
-				string iso_datetime = to_iso_8601(std::chrono::system_clock::now());
-				json jPayload;
-				jPayload["time"] = iso_datetime;
-				jPayload["temp"] = instance->temperature;
-				jPayload["target"] = instance->targetTemperature;
-				jPayload["output"] = instance->pidOutput;
-				string payload = jPayload.dump(-1, ' ', false, json::error_handler_t::replace);
-
-				// enqueue blockiert nicht (publish konnte bei nicht erreichbarem Broker den Messtakt anhalten)
-				esp_mqtt_client_enqueue(instance->mqttClient, instance->mqttTopic.c_str(), payload.c_str(), 0, 1, 1, true);
-			}
+			instance->repeatAlarm(nowUs);
+			instance->saveRunState(false);
 		}
+
+		// MQTT außerhalb des stateMutex senden (früher unter Lock: ein hängender Broker bremste die Regelung)
+		instance->flushMqtt();
 	}
 
+	esp_task_wdt_delete(NULL);
 	vTaskDelete(NULL);
+}
+
+void BrewEngine::flushMqtt()
+{
+	std::deque<std::pair<string, string>> pending;
+	{
+		std::lock_guard<std::mutex> lock(this->mqttMutex);
+		pending.swap(this->mqttQueue);
+	}
+	if (!this->mqttEnabled)
+	{
+		return;
+	}
+	for (auto &[topic, payload] : pending)
+	{
+		// enqueue blockiert nicht (publish konnte bei nicht erreichbarem Broker den Messtakt anhalten)
+		esp_mqtt_client_enqueue(this->mqttClient, topic.c_str(), payload.c_str(), 0, 1, 1, true);
+	}
 }
 
 void BrewEngine::pidLoop(void *arg)
@@ -2327,9 +3206,13 @@ void BrewEngine::pidLoop(void *arg)
 	int64_t windowStartUs = lastUs;
 	int logCounter = 0;
 	PlausibilityMonitor plausibility;
+	BoilControl boilControl;
+
+	esp_task_wdt_add(NULL);
 
 	while (instance->loopAlive(generation))
 	{
+		esp_task_wdt_reset();
 		{
 			std::lock_guard<std::recursive_mutex> lock(instance->stateMutex);
 			if (!instance->loopAlive(generation))
@@ -2366,17 +3249,34 @@ void BrewEngine::pidLoop(void *arg)
 			auto toC = [&](float t)
 			{ return instance->temperatureScale == Fahrenheit ? (t - 32.0) / 1.8 : (double)t; };
 
-			// Kochen: Ziel auf den Siedepunkt begrenzen; ab Siedepunkt - 1 K feste Kochleistung
+			// Kochen (Soll >= Siedepunkt): volle Leistung bis Siedepunkt - 1 K, dann verriegelt feste
+			// Kochleistung bis unter Siedepunkt - 3 K (siehe boil-control.h). Früher regelte der PID bis
+			// kurz vor dem Siedepunkt und drosselte; es stagnierte bei 97-98 °C.
 			double boilC = instance->activeBoilTempC();
 			double targetC = toC(instance->targetTemperature);
-			bool boilHold = valid && targetC >= boilC - 0.05 && toC(instance->temperature) >= boilC - 1.0;
+			double tempC = toC(instance->temperature);
+			bool boilTarget = BoilControl::isBoilTarget(targetC, boilC);
+			bool boilMode = valid && boilTarget;
+			// Trockenkochschutz auch bei fester Leistung (Override, App-Leistung): sonst kocht z. B.
+			// "100 %" bei einer Maischrast unbegrenzt, ohne dass die Kochzeit gezählt wird
+			bool heatingToBoil = boilTarget || (overrideOutput.has_value() && overrideOutput.value() > 0);
+			if (valid)
+			{
+				// ein kurzer Messaussetzer setzt weder Kochzeit noch Verriegelung zurück
+				boilControl.track(dt, heatingToBoil, tempC, boilC);
+			}
+			if (valid && heatingToBoil && boilControl.secondsAtBoil() > instance->maxBoilMinutes * 60.0)
+			{
+				instance->safetyStop("MAX_BOIL_TIME", "Boiling longer than " + to_string(instance->maxBoilMinutes) + " min (boil-dry protection)");
+				break;
+			}
 
 			double pidOut = 0;
 			if (valid)
 			{
 				// bei fester Leistung/Boost/Kochen den I-Anteil einfrieren (sonst Windup)
-				bool integrate = !overrideOutput.has_value() && boost == Off && !boilHold;
-				pidOut = pid->update(toC(instance->temperature), std::min(targetC, boilC), dt, integrate);
+				bool integrate = !overrideOutput.has_value() && boost == Off && !boilMode;
+				pidOut = pid->update(tempC, std::min(targetC, boilC), dt, integrate);
 			}
 			else
 			{
@@ -2394,9 +3294,9 @@ void BrewEngine::pidLoop(void *arg)
 				// Here we don't override the pidOutput display since we want the user to see the pid values even when overriding
 				outputPercent = std::clamp<int>(overrideOutput.value(), 0, 100);
 			}
-			else if (boilHold)
+			else if (boilMode)
 			{
-				outputPercent = instance->boilPowerPercent;
+				outputPercent = boilControl.output(tempC, boilC, instance->boilPowerPercent);
 				instance->pidOutput = outputPercent;
 			}
 			else if (boost == Boost)
@@ -2410,18 +3310,28 @@ void BrewEngine::pidLoop(void *arg)
 				instance->pidOutput = 0;
 			}
 
-			// Plausibilitätsprüfungen (nur mit gültigem Messwert)
+			// Pumpenverriegelung: nur heizen, solange Pumpe/Rührwerk läuft (Anbrennen, Trockenlauf
+			// des Heizelements bei RIMS/HERMS)
+			bool waitPump = instance->heatRequiresPump && !instance->stirOutputOn;
+			if (waitPump)
+			{
+				outputPercent = 0;
+			}
+			if (waitPump != instance->heatWaitPump)
+			{
+				instance->heatWaitPump = waitPump;
+				instance->logEvent("pump", waitPump ? "Heating held: pump is off" : "Pump running, heating released");
+			}
+
+			// Plausibilitätsprüfungen (nur mit gültigem Messwert). Feste Leistung (Override,
+			// App-Leistungsmodus) ohne die Bedingung "weit unter dem Ziel" prüfen.
 			if (valid && instance->plausibilityChecks)
 			{
-				string fault = plausibility.check(nowUs, toC(instance->temperature), targetC, outputPercent, boilC);
+				string fault = plausibility.check(nowUs, tempC, targetC, outputPercent, boilC, overrideOutput.has_value());
 				if (!fault.empty())
 				{
 					ESP_LOGE(TAG, "Plausibility: %s, stopping!", fault.c_str());
-					instance->logRemote("Plausibility: " + fault);
-					instance->stopUnlocked();
-					instance->faultMessage = fault;
-					instance->statusText = "Fault";
-					instance->Beep(3);
+					instance->safetyStop(plausibility.lastCode(), fault);
 					break;
 				}
 			}
@@ -2460,6 +3370,18 @@ void BrewEngine::pidLoop(void *arg)
 			for (auto &heater : instance->heaters)
 			{
 				double onUntil = heater->enabled ? heater->burnTime * window / 100.0 : 0; // % -> Sekunden im Fenster
+				// Mindest-Ein-/Auszeit 5 s: kürzere Pulse belasten Relais/Schütze und bringen kaum Wärme
+				if (window >= 15)
+				{
+					if (onUntil > 0 && onUntil < 5)
+					{
+						onUntil = 0;
+					}
+					else if (onUntil < window && window - onUntil < 5)
+					{
+						onUntil = window;
+					}
+				}
 				bool should = elapsed < onUntil;
 				if (heater->burn && !should)
 				{
@@ -2480,6 +3402,7 @@ void BrewEngine::pidLoop(void *arg)
 		instance->noteStack("pid");
 		vTaskDelay(pdMS_TO_TICKS(1000));
 	}
+	esp_task_wdt_delete(NULL);
 
 	{
 		std::lock_guard<std::recursive_mutex> lock(instance->stateMutex);
@@ -2521,8 +3444,11 @@ void BrewEngine::outputLoop(void *arg)
 	int64_t lastLockedUs = esp_timer_get_time();
 	bool lockStarved = false;
 
+	esp_task_wdt_add(NULL);
+
 	while (instance->loopAlive(generation))
 	{
+		esp_task_wdt_reset();
 		instance->noteStack("output");
 		vTaskDelay(pdMS_TO_TICKS(1000));
 		if (!instance->loopAlive(generation))
@@ -2569,7 +3495,8 @@ void BrewEngine::outputLoop(void *arg)
 			lockStarved = false;
 		}
 
-		bool allowed = pidAlive && instance->temperatureValid();
+		bool allowed = pidAlive && instance->temperatureValid() && instance->outputsEnabled && instance->configFault.empty() &&
+					   (!instance->heatRequiresPump || instance->stirOutputOn);
 		for (auto const &heater : instance->heaters)
 		{
 			if (heater->pinNr == GPIO_NUM_0)
@@ -2580,6 +3507,8 @@ void BrewEngine::outputLoop(void *arg)
 			gpio_set_level(heater->pinNr, on ? instance->gpioHigh : instance->gpioLow);
 		}
 	}
+
+	esp_task_wdt_delete(NULL);
 
 	// set outputs off and quit thread; eine neue Runde schaltet innerhalb 1 s wieder ein
 	{
@@ -2633,14 +3562,18 @@ void BrewEngine::controlLoop(void *arg)
 			// Halt: Pause oder Fühlerausfall. Der Plan steht (alle Zeiten werden verschoben), die
 			// Temperatur wird – mit gültigem Messwert – weiter gehalten. Früher lief der Plan bei
 			// Fühlerausfall blind weiter und die Rasten waren hinterher zu kurz.
-			bool hold = instance->paused || !instance->temperatureValid();
+			// Bestätigung ausstehend: Plan steht ebenfalls, die Temperatur wird gehalten
+			bool hold = instance->paused || !instance->temperatureValid() || instance->awaitingConfirm.has_value();
 			if (hold)
 			{
 				if (!wasHolding)
 				{
-					ESP_LOGW(TAG, "Schedule on hold (%s)", instance->paused ? "paused" : "sensor fault");
+					ESP_LOGW(TAG, "Schedule on hold (%s)", instance->paused ? "paused" : (instance->awaitingConfirm.has_value() ? "waiting for confirmation" : "sensor fault"));
 				}
 				holdMs += deltaMs;
+				// Überzeitgrenzen zählen nur, solange der Plan läuft (Pause, Fühlerhalt, Bestätigung)
+				st.overTimeStartUs += deltaMs * 1000;
+				st.overTimeSamples.clear();
 				if (holdMs >= 1000)
 				{
 					auto delta = seconds(holdMs / 1000);
@@ -2671,16 +3604,40 @@ void BrewEngine::controlTick(ControlState &st, system_clock::time_point now)
 	auto nextPos = this->executionSteps.find(this->currentMashStep);
 	if (nextPos == this->executionSteps.end())
 	{
-		// Programmende (früher: kein Signal, der Kessel blieb einfach stehen)
+		// Programmende: zuerst alle noch offenen Hinweise (früher gingen Hinweise kurz vor dem Ende
+		// verloren, z. B. "Flameout-Hopfen"), dann das Ende melden
+		for (auto &notification : this->notifications)
+		{
+			this->fireNotification(notification);
+		}
 		ESP_LOGI(TAG, "Program Finished");
-		this->logRemote("Program Finished");
+		string name = this->selectedMashScheduleName;
+		string next = this->runningSchedule ? this->runningSchedule->nextSchedule : "";
 		this->stopUnlocked(false);
 		this->statusText = "Finished";
-		this->Beep(3);
+		this->logEvent("finished", "Program " + name + " finished");
+		this->raiseEvent("finished", name, next.empty() ? "Program finished" : "Program finished, next: " + next, true, 3);
+		if (!next.empty() && this->mashSchedules.count(next))
+		{
+			this->selectedMashScheduleName = next; // Folgeplan vorwählen (nicht automatisch starten)
+		}
 		return;
 	}
 	auto nextStep = nextPos->second;
 	int64_t nowUs = esp_timer_get_time();
+
+	// Rastwechsel: Pumpe nach Einstellung der Rast, Laufzustand sichern
+	if (nextStep->mashStepIndex != st.lastMashStep)
+	{
+		st.lastMashStep = nextStep->mashStepIndex;
+		if (this->runningSchedule && nextStep->mashStepIndex >= 0 && nextStep->mashStepIndex < (int)this->runningSchedule->steps.size())
+		{
+			auto mashStep = this->runningSchedule->steps[nextStep->mashStepIndex];
+			this->applyStepPump(mashStep->pump);
+			this->logEvent("step", "Step " + to_string(nextStep->mashStepIndex + 1) + ": " + mashStep->name);
+		}
+		this->saveRunState(true);
+	}
 
 	// Ziel: ein manueller Sollwert gilt für die ganze Rast (früher nur bis zum nächsten Teilschritt)
 	this->targetTemperature = this->overrideTargetTemperature.has_value() ? this->overrideTargetTemperature.value() : nextStep->temperature;
@@ -2696,39 +3653,50 @@ void BrewEngine::controlTick(ControlState &st, system_clock::time_point now)
 		secondsToGo = chrono::duration_cast<chrono::seconds>(nextStep->time - now).count();
 	}
 
-	// Boost: volle Leistung bis boostModeUntil % des Ziels, dann Pause bis die Temperatur wieder
-	// fällt (Nachlauf des Heizelements abwarten). Früher endete die Pause beim ersten Rauschen um
-	// 0,06 K oder hing ohne Abfall ewig; jetzt: Abfall um 0,2 K unter das Maximum oder 15 min.
+	// Boost: volle Leistung bis boostOffsetK unter dem Ziel, dann Pause, bis die Temperatur nicht
+	// mehr steigt (Nachlauf des Heizelements), höchstens 5 min. Früher endete der Boost bei einem
+	// Prozentsatz des Ziels in °C/°F (in °F viel zu früh) und die Pause dauerte bis zu 15 min.
 	if (nextStep->allowBoost && !st.boostDone)
 	{
 		if (!std::isfinite(st.boostUntil))
 		{
-			st.boostUntil = nextStep->temperature * (float)this->boostModeUntil / 100.0f;
+			st.boostUntil = nextStep->temperature - this->kelvinDisplay((float)this->boostOffsetK);
 		}
 
 		if (this->boostStatus == Off && this->temperature < st.boostUntil)
 		{
 			ESP_LOGI(TAG, "Boost Start Until: %.1f", st.boostUntil);
-			this->logRemote("Boost Start");
+			this->logEvent("boost", "Boost start");
 			this->boostStatus = Boost;
 			this->resetPitTime = true;
+		}
+		else if (this->boostStatus == Off)
+		{
+			st.boostDone = true; // schon nah genug am Ziel: kein Boost
 		}
 		else if (this->boostStatus == Boost && this->temperature >= st.boostUntil)
 		{
 			ESP_LOGI(TAG, "Boost Rest Start");
-			this->logRemote("Boost Rest Start");
+			this->logEvent("boost", "Boost rest");
 			this->boostStatus = Rest;
 			st.restMaxTemp = this->temperature;
+			st.restMaxUs = nowUs;
 			st.restStartUs = nowUs;
 			this->resetPitTime = true;
 		}
 		else if (this->boostStatus == Rest)
 		{
-			st.restMaxTemp = std::max<float>(st.restMaxTemp, this->temperature);
-			if (this->temperature < st.restMaxTemp - this->kelvinDisplay(0.2f) || nowUs - st.restStartUs > 15LL * 60 * 1000000)
+			if (this->temperature > st.restMaxTemp + this->kelvinDisplay(0.05f))
+			{
+				st.restMaxTemp = this->temperature;
+				st.restMaxUs = nowUs;
+			}
+			bool noLongerRising = nowUs - st.restMaxUs > 60LL * 1000000;
+			bool falling = this->temperature < st.restMaxTemp - this->kelvinDisplay(0.2f);
+			if (noLongerRising || falling || nowUs - st.restStartUs > 5LL * 60 * 1000000)
 			{
 				ESP_LOGI(TAG, "Boost Rest End");
-				this->logRemote("Boost Rest End");
+				this->logEvent("boost", "Boost rest end");
 				this->boostStatus = Off;
 				st.boostDone = true; // kein zweiter Boost in diesem Schritt
 				this->resetPitTime = true;
@@ -2745,9 +3713,10 @@ void BrewEngine::controlTick(ControlState &st, system_clock::time_point now)
 		if (nextStep->extendIfNeeded && !this->inOverTime && missing >= reachMargin)
 		{
 			ESP_LOGI(TAG, "OverTime Start");
-			this->logRemote("OverTime Start");
+			this->logEvent("overtime", "Overtime start (target not reached)");
 			this->inOverTime = true;
 			st.overTimeStartUs = nowUs;
+			st.overTimeStartTemp = this->temperature;
 			st.overTimeAlarmed = false;
 			st.overTimeSamples.clear();
 		}
@@ -2768,29 +3737,43 @@ void BrewEngine::controlTick(ControlState &st, system_clock::time_point now)
 				stagnant = missing <= this->kelvinDisplay(1.5f) && rise < this->kelvinDisplay(0.5f);
 			}
 
+			// Grenze für Aufheiz-Überzeit; mit bekanntem Kesselvolumen mindestens die doppelte
+			// erwartete Aufheizzeit (großer Kessel, schwache Heizung)
+			double limitMin = this->maxOvertimeMinutes;
+			float rate = this->expectedRateKPerMin();
+			if (std::isfinite(rate) && rate > 0)
+			{
+				double expected = std::fabs(reachTarget - st.overTimeStartTemp) / this->kelvinDisplay(1.0f) / rate;
+				limitMin = std::max(limitMin, 2.0 * expected);
+			}
+
 			if (missing <= reachMargin || stagnant)
 			{
 				ESP_LOGI(TAG, "OverTime Done%s", stagnant ? " (stagnating)" : "");
-				this->logRemote(stagnant ? "OverTime Done (stagnating)" : "OverTime Done");
+				this->logEvent("overtime", stagnant ? "Overtime done (temperature stagnating)" : "Overtime done");
 				if (stagnant)
 				{
-					this->Beep(2);
+					this->raiseEvent("notification", "Target not reached", "Temperature stopped rising below the target; the schedule continues", true, 2);
 				}
 				this->inOverTime = false;
 				this->recalculateScheduleAfterOverTime();
 				gotoNextStep = true;
 			}
+			else if (!nextStep->cooling && nowUs - st.overTimeStartUs > (int64_t)(limitMin * 60 * 1000000))
+			{
+				this->safetyStop("MAX_OVERTIME", "Heating overtime exceeded " + to_string((int)limitMin) + " min (heater or sensor fault?)");
+				return;
+			}
 			else if (!st.overTimeAlarmed && nowUs - st.overTimeStartUs > 30LL * 60 * 1000000)
 			{
 				ESP_LOGW(TAG, "OverTime longer than 30 min");
-				this->logRemote("OverTime longer than 30 min");
+				this->logEvent("overtime", "Overtime longer than 30 min");
 				st.overTimeAlarmed = true;
-				this->Beep(2);
+				this->raiseEvent("notification", "Long overtime", "The target temperature has not been reached for 30 min", true, 2);
 			}
 		}
 		else
 		{
-			ESP_LOGI(TAG, "Going to next Step");
 			gotoNextStep = true;
 		}
 	}
@@ -2802,8 +3785,25 @@ void BrewEngine::controlTick(ControlState &st, system_clock::time_point now)
 		this->resetPitTime = true;
 	}
 
+	if (gotoNextStep && nextStep->confirmAfter)
+	{
+		// Bestätigung abwarten (Malz eingemaischt, Läutern fertig ...): Temperatur halten, Plan steht
+		if (!this->awaitingConfirm.has_value())
+		{
+			bool start = nextStep->confirmKind == "start";
+			string message = start ? "Temperature reached: add the malt, then confirm" : "Rest finished: confirm to continue";
+			uint32_t seq = this->raiseEvent("confirm", nextStep->name, message, true, 2);
+			this->awaitingConfirm = AwaitConfirm{seq, nextStep->name, message, nextStep->confirmKind, time(0)};
+			this->logEvent("confirm", "Waiting for confirmation: " + nextStep->name);
+			this->runningVersion++;
+			this->saveRunState(true);
+		}
+		return;
+	}
+
 	if (gotoNextStep)
 	{
+		ESP_LOGI(TAG, "Going to next Step");
 		int prevMashStep = nextStep->mashStepIndex;
 		this->currentMashStep++;
 
@@ -2815,30 +3815,21 @@ void BrewEngine::controlTick(ControlState &st, system_clock::time_point now)
 		if (following != this->executionSteps.end() && following->second->mashStepIndex != prevMashStep)
 		{
 			this->overrideTargetTemperature = std::nullopt; // neuer Rast: manueller Sollwert endet
+			this->mashInConfirmed = false;
 		}
 		st.resetPIDNextStep = true;
 	}
 
-	// notifications, but only when not in overtime
-	if (!this->inOverTime && !this->notifications.empty())
+	// Hinweise (nicht in der Überzeit: deren Zeiten werden danach verschoben). Alle fälligen auf
+	// einmal (früher höchstens einer je Sekunde und erst nach dem Zeitpunkt).
+	if (!this->inOverTime)
 	{
-		// they are sorted so we just have to check the first one that is not done
 		for (auto &notification : this->notifications)
 		{
-			if (notification->done)
+			if (!notification->done && now >= notification->timePoint)
 			{
-				continue;
+				this->fireNotification(notification);
 			}
-			if (now > notification->timePoint)
-			{
-				ESP_LOGI(TAG, "Notify %s", notification->name.c_str());
-				if (notification->buzzer)
-				{
-					this->Beep(1);
-				}
-				notification->done = true;
-			}
-			break;
 		}
 	}
 }
@@ -2859,7 +3850,17 @@ bool BrewEngine::skipStep()
 		last = it;
 		++it;
 	}
-	auto delta = chrono::duration_cast<chrono::seconds>(last->second->time - std::chrono::system_clock::now());
+	auto now = std::chrono::system_clock::now();
+	// Hinweise im übersprungenen Teil jetzt auslösen (früher wurden sie nach vorne geschoben und
+	// lagen dann in der Vergangenheit oder gingen verloren)
+	for (auto &notification : this->notifications)
+	{
+		if (!notification->done && notification->timePoint <= last->second->time)
+		{
+			this->fireNotification(notification);
+		}
+	}
+	auto delta = chrono::duration_cast<chrono::seconds>(last->second->time - now);
 	for (auto j = it; j != this->executionSteps.end(); ++j)
 	{
 		j->second->time -= delta;
@@ -2875,9 +3876,16 @@ bool BrewEngine::skipStep()
 	this->inOverTime = false;
 	this->boostStatus = Off;
 	this->overrideTargetTemperature = std::nullopt;
+	if (this->awaitingConfirm.has_value())
+	{
+		this->notifyLog.ackOne(this->awaitingConfirm->seq);
+		this->awaitingConfirm.reset();
+	}
 	this->resetPitTime = true;
 	this->runningVersion++;
+	this->logEvent("step", "Skipped step " + to_string(mashStep + 1));
 	ESP_LOGI(TAG, "Skipped mash step %d", mashStep);
+	this->saveRunState(true);
 	return true;
 }
 
@@ -2917,6 +3925,14 @@ string BrewEngine::validateSchedule(MashSchedule *schedule)
 		{
 			return "step time out of range (0-1440 min)";
 		}
+		if (!std::isfinite(step->strikeTemp) || step->strikeTemp < 0 || step->strikeTemp > maxTemp)
+		{
+			return "strike temperature out of range";
+		}
+		if (step->name.size() > 60)
+		{
+			return "step name too long (max 60)";
+		}
 	}
 	for (auto notification : schedule->notifications)
 	{
@@ -2924,6 +3940,18 @@ string BrewEngine::validateSchedule(MashSchedule *schedule)
 		{
 			return "notification time out of range (0-2880 min)";
 		}
+		if (notification->ref != "start" && (notification->stepIndex < 0 || notification->stepIndex >= (int)schedule->steps.size()))
+		{
+			return "notification refers to a step that does not exist";
+		}
+		if (notification->name.size() > 60 || notification->message.size() > 200)
+		{
+			return "notification name/message too long (60/200)";
+		}
+	}
+	if (schedule->nextSchedule.size() > 60 || schedule->name.size() > 60)
+	{
+		return "schedule name too long (max 60)";
 	}
 	return "";
 }
@@ -2965,7 +3993,7 @@ void BrewEngine::reboot(void *arg)
 
 void BrewEngine::Beep(uint8_t count)
 {
-	if (this->buzzer_PIN > 0 && count > 0)
+	if (this->buzzer_PIN > 0 && count > 0 && this->outputsEnabled)
 	{
 		xTaskCreate(&this->buzzer, "buzzer_task", 2048, (void *)(uintptr_t)count, 10, NULL);
 	}
@@ -3029,7 +4057,7 @@ float BrewEngine::GetTemperatureC()
 int BrewEngine::GetOutputPercent()
 {
 	std::lock_guard<std::recursive_mutex> lock(this->stateMutex);
-	if (!this->controlRun || !this->temperatureValid())
+	if (!this->controlRun || !this->temperatureValid() || this->heatWaitPump)
 	{
 		return 0;
 	}
@@ -3063,6 +4091,54 @@ void BrewEngine::SetExternalControl(const ExternalControl &requested)
 	{
 		c.heat = false;
 	}
+	if (!this->appHeatAllowed && (c.heat || c.pump))
+	{
+		// Standard: die App darf nur anzeigen. Ein BLE-Gerät in Reichweite könnte sonst ohne jede
+		// Anmeldung heizen (das G30-Protokoll kennt keine Authentifizierung).
+		if (c.heat && !this->extApplied.heat && !this->extHeatRefusedLogged)
+		{
+			this->logEvent("app", "App heat request ignored: 'Allow app to heat' is off");
+			this->extHeatRefusedLogged = true;
+		}
+		if (c.heat)
+		{
+			this->extStopRequest = true;
+		}
+		c.heat = false;
+		c.pump = false;
+	}
+	else if (c.heat && !this->extApplied.heat)
+	{
+		// Neues Heizen durch die App: dieselben Sperren wie beim Start im Web
+		string refused;
+		if (!this->configFault.empty())
+			refused = "configuration fault";
+		else if (!this->faultAcked)
+			refused = "safety shutdown not acknowledged";
+		else if (this->controlRun && !this->extOwnsRun)
+			refused = "a program from the web interface is running";
+		if (!refused.empty())
+		{
+			// früher übernahm die App einen laufenden Web-Brauplan einfach (der Plan war weg)
+			if (!this->extHeatRefusedLogged)
+			{
+				this->logEvent("app", "App heat request refused: " + refused);
+				this->extHeatRefusedLogged = true;
+			}
+			this->extStopRequest = true;
+			c.heat = false;
+		}
+		else if (!this->resumeInfo.is_null())
+		{
+			this->logEvent("app", "Interrupted run discarded: the app started heating");
+			this->clearRunState();
+			this->statusText = "Idle";
+		}
+	}
+	if (!requested.heat)
+	{
+		this->extHeatRefusedLogged = false; // nächster Heizwunsch wird wieder protokolliert
+	}
 
 	// nur Änderungen umsetzen
 	if (c == this->extApplied)
@@ -3080,9 +4156,9 @@ void BrewEngine::SetExternalControl(const ExternalControl &requested)
 			target = target * 1.8f + 32;
 		}
 
-		// Ein laufender Web-Brauplan wird von der App übernommen; Wechsel Maische/Kochen braucht
-		// einen Neustart, weil pidLoop Heizer und PID-Parameter beim Start festlegt.
-		if (this->controlRun && (!this->extOwnsRun || this->boilRun != c.boil))
+		// Wechsel Maische/Kochen braucht einen Neustart, weil pidLoop Heizer und PID-Parameter beim
+		// Start festlegt. Ein Web-Lauf wird nie übernommen (oben abgewiesen).
+		if (this->controlRun && this->extOwnsRun && this->boilRun != c.boil)
 		{
 			this->stopUnlocked(false);
 		}
@@ -3098,7 +4174,15 @@ void BrewEngine::SetExternalControl(const ExternalControl &requested)
 			this->boostStatus = Off;
 			if (!prev.heat)
 			{
-				this->tempLog.clear(); // neues Log nur bei echtem Neustart, nicht beim Wechsel Maische/Kochen
+				// neuer Lauf: Protokoll nur löschen, wenn es alt ist (Maischen + Kochen bleiben zusammen)
+				auto lastPoint = this->tempLog.last();
+				if (!lastPoint || (int64_t)time(0) - (int64_t)lastPoint->time > 6 * 3600)
+				{
+					this->tempLog.clear();
+					this->eventLog.clear();
+				}
+				this->runStartUs = esp_timer_get_time();
+				this->logEvent("app", string("App started heating (") + (c.boil ? "boil" : "mash") + ")");
 			}
 			for (auto const &step : this->executionSteps)
 			{
@@ -3128,6 +4212,7 @@ void BrewEngine::SetExternalControl(const ExternalControl &requested)
 		// nur abschalten, was die App selbst gestartet hat
 		ESP_LOGI(TAG, "External control: heat off");
 		this->stopUnlocked(false);
+		this->logEvent("app", "App switched heating off");
 	}
 
 	if (this->stir_PIN)
@@ -3148,20 +4233,45 @@ void BrewEngine::SetExternalControl(const ExternalControl &requested)
 	this->extActive = c.session || c.heat || c.pump;
 }
 
-string BrewEngine::processCommand(const string &payLoad)
+string BrewEngine::processCommand(const string &payLoad, const string &pin)
 {
 	ESP_LOGD(TAG, "payLoad %s", payLoad.c_str());
 
 	json jCommand = json::parse(payLoad); // Fehler werden im apiPostHandler abgefangen
 	if (!jCommand.is_object() || !jCommand.contains("command") || !jCommand["command"].is_string())
 	{
-		return R"({"data":null,"success":false,"message":"command missing"})";
+		return R"({"data":null,"success":false,"message":"command missing","code":"INVALID"})";
 	}
 	string command = jCommand["command"];
-	json data = jCommand.contains("data") ? jCommand["data"] : json();
+	json data = jCommand.contains("data") && jCommand["data"].is_object() ? jCommand["data"] : json::object();
+	string requestId = jCommand.contains("requestId") && jCommand["requestId"].is_string() ? jCommand["requestId"].get<string>() : "";
+	if (requestId.size() > 40)
+	{
+		requestId.clear();
+	}
 
 	ESP_LOGD(TAG, "processCommand %s", command.c_str());
-	ESP_LOGD(TAG, "data %s", data.dump(-1, ' ', false, json::error_handler_t::replace).c_str());
+
+	auto reply = [](const json &resultData, bool success, const string &message, const string &code)
+	{
+		json j;
+		j["data"] = resultData;
+		j["success"] = success;
+		if (!message.empty())
+		{
+			j["message"] = message;
+		}
+		if (!code.empty())
+		{
+			j["code"] = code;
+		}
+		return j.dump(-1, ' ', false, json::error_handler_t::replace);
+	};
+
+	static const char *const readOnlyCommands[] = {"Data", "GetRunningSchedule", "GetMashSchedules", "GetPIDSettings", "GetTempSettings",
+												   "GetHeaterSettings", "GetSystemSettings", "GetWifiSettings", "GetStackInfo", "GetBrewLog"};
+	bool readOnly = std::any_of(std::begin(readOnlyCommands), std::end(readOnlyCommands), [&](const char *c)
+								{ return command == c; });
 
 	// Lange blockierende Befehle (WLAN-Scan ~3 s, NVS, 1-Wire-Suche) laufen ohne stateMutex,
 	// damit Regel- und Ausgabetasks nicht warten müssen. Sie fassen keinen Regelzustand an.
@@ -3173,115 +4283,143 @@ string BrewEngine::processCommand(const string &payLoad)
 	{
 		stateLock.lock();
 	}
+
+	// PIN: alle ändernden Befehle außer Stop (Not-Aus muss immer gehen)
+	// apiPin wird unter stateMutex UND apiMutex geschrieben; hier (auch ohne stateMutex) unter apiMutex lesen
+	std::unique_lock<std::mutex> pinLock(this->apiMutex);
+	if (!readOnly && command != "Stop" && !this->apiPin.empty())
+	{
+		int64_t nowUs = esp_timer_get_time();
+		if (nowUs < this->pinLockedUntilUs)
+		{
+			int secs = (int)((this->pinLockedUntilUs - nowUs) / 1000000) + 1;
+			return reply(nullptr, false, "Too many wrong PINs, try again in " + to_string(secs) + " s", "PIN_LOCKED");
+		}
+		// Vergleich in konstanter Zeit
+		bool ok = pin.size() == this->apiPin.size();
+		uint8_t diff = 0;
+		for (size_t i = 0; i < this->apiPin.size(); i++)
+		{
+			diff |= (uint8_t)(this->apiPin[i] ^ (i < pin.size() ? pin[i] : 0));
+		}
+		ok = ok && diff == 0;
+		if (!ok)
+		{
+			if (++this->pinFailures >= 5)
+			{
+				this->pinFailures = 0;
+				this->pinLockedUntilUs = nowUs + 60LL * 1000000;
+			}
+			return reply(nullptr, false, pin.empty() ? "PIN required" : "Wrong PIN", "PIN_REQUIRED");
+		}
+		this->pinFailures = 0;
+	}
+	pinLock.unlock();
+
+	// Wiederholte Anfrage (Timeout über schwaches WLAN): gespeicherte Antwort, nicht erneut ausführen
+	if (!readOnly && !requestId.empty())
+	{
+		std::lock_guard<std::mutex> apiLock(this->apiMutex);
+		for (auto &[id, response] : this->requestCache)
+		{
+			if (id == requestId)
+			{
+				return response;
+			}
+		}
+	}
+
 	uint32_t writeErrorsBefore = this->settingsManager->WriteErrors;
 
 	json resultData = {};
 	string message = "";
+	string code = "";
 	bool success = true;
+	auto fail = [&](const char *c, const string &msg)
+	{
+		success = false;
+		code = c;
+		message = msg;
+	};
+	auto expectedStepMatches = [&]()
+	{
+		if (!data.contains("expectedStep") || !data["expectedStep"].is_number_integer())
+		{
+			return true;
+		}
+		auto pos = this->executionSteps.find(this->currentMashStep);
+		return pos != this->executionSteps.end() && pos->second->mashStepIndex == data["expectedStep"].get<int>();
+	};
 
 	// Betriebssicherheit: Während eines Laufs (Web, Taster oder App) keine Befehle, die das Gerät
-	// neu starten oder Messung/Regelung umkonfigurieren. Ein Neustart mitten im Kochen schaltet die
-	// Heizung ab und der Lauf ginge verloren; eine 1-Wire-Suche blockiert den Bus und kann einen
-	// Sensorfehler auslösen. Erst stoppen, dann ausführen.
-	static const char *const blockedWhileRunning[] = {"Reboot", "FactoryReset", "BootIntoRecovery", "DetectTempSensors", "SaveTempSettings", "SaveSystemSettings"};
+	// neu starten oder die Messung umkonfigurieren. Ein Neustart mitten im Kochen schaltet die
+	// Heizung ab; eine 1-Wire-Suche blockiert den Bus. Erst stoppen, dann ausführen.
+	// (Fühlereinstellungen sind erlaubt: einen ausgefallenen Steuerfühler abwählen hält den Sud am Laufen.)
+	static const char *const blockedWhileRunning[] = {"Reboot", "FactoryReset", "BootIntoRecovery", "DetectTempSensors", "SaveSystemSettings", "SaveHeaterSettings", "ClearLog"};
 	if (this->controlRun && std::any_of(std::begin(blockedWhileRunning), std::end(blockedWhileRunning), [&](const char *c)
 										 { return command == c; }))
 	{
 		ESP_LOGW(TAG, "Command %s rejected: program running", command.c_str());
-		json jBlocked;
-		jBlocked["data"] = nullptr;
-		jBlocked["success"] = false;
-		jBlocked["message"] = "Not possible while a program is running. Stop the program first.";
-		return jBlocked.dump();
+		return reply(nullptr, false, "Not possible while a program is running. Stop the program first.", "RUNNING");
 	}
+
+	auto round1 = [](float v)
+	{ return std::round(v * 10) / 10.0; };
+
+	auto tempLogChunk = [&](json &target)
+	{
+		int64_t after = data.contains("lastDate") && data["lastDate"].is_number() ? data["lastDate"].get<int64_t>() : -1;
+		json jTempLog = json::array();
+		bool complete = this->tempLog.forEachAfter(after, 400, [&](const TempLog::Point &p)
+												   { jTempLog.push_back({{"time", p.time}, {"temp", p.tenths / 10.0}}); });
+		target["tempLog"] = jTempLog;
+		target["logComplete"] = complete;
+		auto last = this->tempLog.last();
+		target["lastLogDateTime"] = last ? (int64_t)last->time : (int64_t)time(0);
+	};
 
 	if (command == "Data")
 	{
-		time_t lastLogDateTime = time(0);
-
-		json jTempLog = json::array({});
-		if (!this->tempLog.empty())
-		{
-			auto lastLog = this->tempLog.rbegin(); // früher rend() -> undefiniertes Verhalten
-			lastLogDateTime = lastLog->first;
-
-			// If we have a last date we only need to send the log increment
-			if (!data["lastDate"].is_null() && data["lastDate"].is_number())
-			{
-				time_t lastClientDate = (time_t)data["lastDate"];
-				ESP_LOGD(TAG, "lastClientDate %s", ctime(&lastClientDate));
-
-				// most efficient seems to loop reverse and add until date is reached
-				for (auto iter = this->tempLog.rbegin(); iter != this->tempLog.rend(); ++iter)
-				{
-					if (iter->first > lastClientDate)
-					{
-						json jTempLogItem;
-						jTempLogItem["time"] = iter->first;
-						jTempLogItem["temp"] = iter->second;
-						jTempLog.push_back(jTempLogItem);
-					}
-					else
-					{
-						break;
-					}
-				}
-			}
-			else
-			{
-				for (auto iter = this->tempLog.rbegin(); iter != this->tempLog.rend(); ++iter)
-				{
-					json jTempLogItem;
-					jTempLogItem["time"] = iter->first;
-					jTempLogItem["temp"] = iter->second;
-					jTempLog.push_back(jTempLogItem);
-				}
-			}
-		}
-
-		// currenttemps is an array of current temps, they are not necessarily all used for control
 		json jCurrentTemps = json::array({});
 		for (auto const &[key, val] : this->currentTemperatures)
 		{
-			json jCurrentTemp;
-			jCurrentTemp["sensor"] = to_string(key);			   // js doesn't support unint64
-			jCurrentTemp["temp"] = (double)((int)(val * 10)) / 10; // round float to 1 digit for display
-			jCurrentTemps.push_back(jCurrentTemp);
+			jCurrentTemps.push_back({{"sensor", to_string(key)}, {"temp", round1(val)}}); // js doesn't support unint64
 		}
 
 		resultData = {
-			{"temp", (double)((int)(this->temperature * 10)) / 10}, // round float to 1 digit for display
+			{"temp", round1(this->temperature)},
 			{"temps", jCurrentTemps},
-			{"targetTemp", (double)((int)(this->targetTemperature * 10)) / 10}, // round float to 1 digit for display,
-			{"manualOverrideTargetTemp", nullptr},
-			{"output", this->pidOutput},
-			{"manualOverrideOutput", nullptr},
+			{"tempUnit", this->temperatureScale == Fahrenheit ? "F" : "C"},
+			{"targetTemp", round1(this->targetTemperature)},
+			{"manualOverrideTargetTemp", this->overrideTargetTemperature.has_value() ? json(round1(this->overrideTargetTemperature.value())) : json(nullptr)},
+			{"output", this->heatWaitPump ? 0 : this->pidOutput},
+			{"manualOverrideOutput", this->manualOverrideOutput.has_value() ? json(this->manualOverrideOutput.value()) : json(nullptr)},
 			{"status", this->statusText},
 			{"stirStatus", this->stirStatusText},
-			{"lastLogDateTime", lastLogDateTime},
-			{"tempLog", jTempLog},
 			{"runningVersion", this->runningVersion},
 			{"inOverTime", this->inOverTime},
 			{"boostStatus", this->boostStatus.load()},
 		};
-
-		if (this->manualOverrideOutput.has_value())
-		{
-			resultData["manualOverrideOutput"] = this->manualOverrideOutput.value();
-		}
-
-		if (this->overrideTargetTemperature.has_value())
-		{
-			resultData["manualOverrideTargetTemp"] = this->overrideTargetTemperature.value();
-		}
+		tempLogChunk(resultData);
 
 		resultData["sensorFault"] = (bool)this->sensorFault;
 		resultData["fault"] = this->faultMessage.empty() ? json(nullptr) : json(this->faultMessage);
+		resultData["faultCode"] = this->faultCode.empty() ? json(nullptr) : json(this->faultCode);
+		resultData["faultAcked"] = this->faultAcked;
+		resultData["configFault"] = this->configFault.empty() ? json(nullptr) : json(this->configFault);
+		resultData["heatWaitPump"] = this->heatWaitPump;
 		resultData["paused"] = this->paused;
 		resultData["serverTime"] = (int64_t)time(0); // UI rechnet Restzeiten mit der Uhr des ESP
-		resultData["boilTemp"] = this->boilPointDisplay();
+		resultData["uptime"] = (int64_t)(esp_timer_get_time() / 1000000);
+		resultData["resetReason"] = this->resetReason;
+		resultData["boilTemp"] = round1(this->boilPointDisplay());
 		resultData["running"] = (bool)this->controlRun;
-		resultData["schedule"] = this->controlRun ? json(this->selectedMashScheduleName) : json(nullptr);
+		resultData["schedule"] = this->controlRun && this->runningSchedule ? json(this->selectedMashScheduleName) : json(nullptr);
+		float rate = this->expectedRateKPerMin();
+		resultData["expectedRateKPerMin"] = std::isfinite(rate) ? json(std::round(this->kelvinDisplay(rate) * 100) / 100.0) : json(nullptr);
+		resultData["pinRequired"] = !this->apiPin.empty();
+		resultData["defaultApPassword"] = this->IsApPasswordPublic && this->IsApPasswordPublic() && !this->acceptDefaultApPassword;
+		resultData["appHeatAllowed"] = this->appHeatAllowed;
 
 		// aktueller Schritt: Rastname, Phase und Ende der Rast (letzter Ausführungsschritt der Rast)
 		resultData["currentStep"] = nullptr;
@@ -3294,16 +4432,13 @@ string BrewEngine::processCommand(const string &payLoad)
 			{
 				last = it;
 			}
-			int total = 0;
-			for (auto &[key, step] : this->executionSteps)
-			{
-				total = std::max(total, step->mashStepIndex + 1);
-			}
+			int total = this->runningSchedule ? (int)this->runningSchedule->steps.size() : 0;
 			resultData["currentStep"] = {
 				{"index", mashStep},
 				{"count", total},
 				{"name", pos->second->name},
 				{"hold", pos->second->hold},
+				{"phase", this->awaitingConfirm.has_value() ? "confirm" : (pos->second->hold ? "hold" : "ramp")},
 				{"target", pos->second->temperature},
 				{"endTime", (int64_t)std::chrono::system_clock::to_time_t(last->second->time)},
 				{"programEndTime", (int64_t)std::chrono::system_clock::to_time_t(this->executionSteps.rbegin()->second->time)},
@@ -3325,6 +4460,35 @@ string BrewEngine::processCommand(const string &payLoad)
 				}
 			}
 		}
+
+		resultData["notifySeq"] = this->notifyLog.seq();
+		resultData["notifyAckSeq"] = this->notifyLog.acked();
+		json jEvents = json::array();
+		for (auto &e : this->notifyLog.all())
+		{
+			jEvents.push_back({{"seq", e.seq}, {"kind", e.kind}, {"name", e.name}, {"message", e.message}, {"time", e.time}, {"acked", e.acked || e.seq <= this->notifyLog.acked()}});
+		}
+		resultData["events"] = jEvents;
+		resultData["awaitingConfirm"] = nullptr;
+		if (this->awaitingConfirm.has_value())
+		{
+			auto &a = this->awaitingConfirm.value();
+			resultData["awaitingConfirm"] = {{"seq", a.seq}, {"name", a.name}, {"message", a.message}, {"kind", a.kind}, {"since", (int64_t)a.since}};
+		}
+		resultData["resume"] = nullptr;
+		if (!this->resumeInfo.is_null())
+		{
+			auto &r = this->resumeInfo;
+			bool hasSchedule = r.contains("schedule");
+			resultData["resume"] = {
+				{"schedule", hasSchedule ? json(r.value("name", "")) : json(nullptr)},
+				{"stepIndex", hasSchedule ? json(r.value("stepIndex", 0)) : json(nullptr)},
+				{"stepName", hasSchedule ? json(r.value("stepName", "")) : json(nullptr)},
+				{"remainingSeconds", hasSchedule && r.value("hold", false) ? json(r.value("remaining", (int64_t)0)) : json(nullptr)},
+				{"savedAt", r.value("savedAt", (int64_t)0)},
+				{"manualTarget", hasSchedule ? json(nullptr) : json(r.value("manualTarget", 0.0))},
+			};
+		}
 		if (this->ExternalStatusJson)
 		{
 			resultData["ble"] = this->ExternalStatusJson();
@@ -3338,62 +4502,83 @@ string BrewEngine::processCommand(const string &payLoad)
 		json jExecutionSteps = json::array({});
 		for (auto const &[key, val] : this->executionSteps)
 		{
-			json jExecutionStep = val->to_json();
-			jExecutionSteps.push_back(jExecutionStep);
+			jExecutionSteps.push_back(val->to_json());
 		}
 		jRunningSchedule["steps"] = jExecutionSteps;
 
 		json jNotifications = json::array({});
 		for (auto &notification : this->notifications)
 		{
-			json jNotification = notification->to_json();
-			jNotifications.push_back(jNotification);
+			jNotifications.push_back(notification->to_json());
 		}
 		jRunningSchedule["notifications"] = jNotifications;
 
 		resultData = jRunningSchedule;
 	}
+	else if (command == "GetBrewLog")
+	{
+		json jEvents = json::array();
+		for (auto &e : this->eventLog.all())
+		{
+			jEvents.push_back({{"time", e.time}, {"type", e.type}, {"text", e.text}});
+		}
+		resultData = {{"events", jEvents}, {"tempUnit", this->temperatureScale == Fahrenheit ? "F" : "C"}};
+		tempLogChunk(resultData);
+	}
+	else if (command == "ClearLog")
+	{
+		this->tempLog.clear();
+		this->eventLog.clear();
+		this->lastLogPointUs = 0;
+	}
 	else if (command == "SetTemp")
 	{
-
-		if (data["targetTemp"].is_null())
+		double maxTemp = this->temperatureScale == Fahrenheit ? 230 : 110;
+		bool manualRun = this->controlRun && !this->runningSchedule && !this->extOwnsRun;
+		if (data.contains("targetTemp") && data["targetTemp"].is_null())
 		{
-			this->overrideTargetTemperature = std::nullopt;
-
-			// when not in a program also direclty set targtetemp
-			if (this->selectedMashScheduleName.empty() == true)
+			if (manualRun)
 			{
-				this->targetTemperature = 0;
+				// ein manueller Lauf ohne Ziel würde gegen 0 °C regeln (also nicht heizen, aber "laufen")
+				fail("NO_TARGET", "A manual run needs a target temperature; stop the run instead");
+			}
+			else
+			{
+				this->overrideTargetTemperature = std::nullopt;
+				if (!this->controlRun && this->selectedMashScheduleName.empty())
+				{
+					this->targetTemperature = 0;
+				}
+				this->resetPitTime = true;
 			}
 		}
-		else if (data["targetTemp"].is_number() && (data["targetTemp"].get<double>() < 0 || data["targetTemp"].get<double>() > (this->temperatureScale == Fahrenheit ? 230 : 110)))
+		else if (!data.contains("targetTemp") || !data["targetTemp"].is_number())
 		{
-			message = "Target temperature out of range";
-			success = false;
+			fail("INVALID", "Incorrect data, number or null expected");
 		}
-		else if (data["targetTemp"].is_number())
+		else if (!(data["targetTemp"].get<double>() > 0) || data["targetTemp"].get<double>() > maxTemp)
 		{
-
-			this->overrideTargetTemperature = (float)data["targetTemp"];
-
-			// when not in a program also direclty set targtetemp
-			if (this->selectedMashScheduleName.empty() == true)
-			{
-				this->targetTemperature = this->overrideTargetTemperature.value();
-			}
+			// früher wurde ein leeres Feld als 0 übernommen
+			fail("OUT_OF_RANGE", "Target temperature must be > 0 and <= " + to_string((int)maxTemp));
+		}
+		else if (this->extOwnsRun)
+		{
+			fail("APP_CONTROL", "The Grainfather app controls the kettle");
 		}
 		else
 		{
-			this->overrideTargetTemperature = std::nullopt;
-
-			message = "Incorrect data, integer or float expected!";
-			success = false;
+			this->overrideTargetTemperature = (float)data["targetTemp"].get<double>();
+			// ohne Plan (manuell, auch vor dem Start) direkt als Ziel übernehmen; im Plan wirkt der Override je Rast
+			if (manualRun || (!this->controlRun && this->selectedMashScheduleName.empty()))
+			{
+				this->targetTemperature = this->overrideTargetTemperature.value();
+			}
+			this->resetPitTime = true;
 		}
 	}
 	else if (command == "SetOverrideOutput")
 	{
-
-		if (data["output"].is_null() == false && data["output"].is_number())
+		if (data.contains("output") && data["output"].is_number())
 		{
 			this->manualOverrideOutput = (int8_t)std::clamp(data["output"].get<int>(), 0, 100);
 		}
@@ -3410,12 +4595,12 @@ string BrewEngine::processCommand(const string &payLoad)
 		if (this->controlRun)
 		{
 			// früher wurde trotzdem der Planname umgestellt -> Anzeige und App-Übergabe falsch
-			message = "A program is already running, stop it first";
-			success = false;
+			fail("ALREADY_RUNNING", "A program is already running, stop it first");
 		}
 		else
 		{
-			if (data["selectedMashSchedule"].is_string())
+			string previous = this->selectedMashScheduleName;
+			if (data.contains("selectedMashSchedule") && data["selectedMashSchedule"].is_string())
 			{
 				this->selectedMashScheduleName = data["selectedMashSchedule"].get<string>();
 			}
@@ -3423,40 +4608,124 @@ string BrewEngine::processCommand(const string &payLoad)
 			{
 				this->selectedMashScheduleName.clear();
 			}
-			string error;
-			if (!this->start(&error))
+			int startStep = data.contains("startStep") && data["startStep"].is_number_integer() ? data["startStep"].get<int>() : 0;
+			string error, errorCode;
+			if (!this->start(&error, &errorCode, startStep))
 			{
-				message = error;
-				success = false;
+				fail(errorCode.empty() ? "INVALID" : errorCode.c_str(), error);
+				if (errorCode == "NOT_FOUND")
+				{
+					this->selectedMashScheduleName = previous;
+				}
 			}
+		}
+	}
+	else if (command == "ResumeRun")
+	{
+		string error, errorCode;
+		if (!this->resumeRun(&error, &errorCode))
+		{
+			fail(errorCode.c_str(), error);
+		}
+	}
+	else if (command == "DiscardRun")
+	{
+		if (this->resumeInfo.is_null())
+		{
+			fail("INVALID", "Nothing to discard");
+		}
+		else
+		{
+			this->clearRunState();
+			this->statusText = "Idle";
+			this->logEvent("resume", "Interrupted run discarded");
 		}
 	}
 	else if (command == "Pause" || command == "Resume")
 	{
 		if (!this->controlRun || this->executionSteps.empty())
 		{
-			message = "No schedule is running";
-			success = false;
+			fail("NOT_RUNNING", "No schedule is running");
 		}
 		else
 		{
-			this->paused = command == "Pause";
+			bool pause = command == "Pause";
+			if (pause != this->paused)
+			{
+				this->paused = pause;
+				this->logEvent("pause", pause ? "Paused" : "Resumed");
+			}
 			this->runningVersion++;
+		}
+	}
+	else if (command == "Confirm")
+	{
+		std::optional<uint32_t> seq;
+		if (data.contains("seq") && data["seq"].is_number_unsigned())
+		{
+			seq = data["seq"].get<uint32_t>();
+		}
+		if (!this->confirm(seq))
+		{
+			fail("NOT_WAITING", "Nothing to confirm (or it was already confirmed)");
+		}
+	}
+	else if (command == "AckNotification")
+	{
+		if (!data.contains("seq") || !data["seq"].is_number_unsigned())
+		{
+			fail("INVALID", "seq expected");
+		}
+		else
+		{
+			uint32_t seq = data["seq"].get<uint32_t>();
+			// eine wartende Bestätigung wird dadurch nicht erteilt, nur der Summer verstummt
+			this->notifyLog.ack(seq);
+		}
+	}
+	else if (command == "AckFault")
+	{
+		if (!this->faultAcked)
+		{
+			this->faultAcked = true;
+			this->logEvent("fault", "Fault acknowledged");
+			// zugehörige Alarm-Ereignisse quittieren
+			for (auto &e : this->notifyLog.all())
+			{
+				if (e.kind == "fault" && !e.acked)
+				{
+					this->notifyLog.ackOne(e.seq);
+				}
+			}
+		}
+		if (!this->controlRun && (this->statusText == "Fault" || this->statusText == "Overtemperature"))
+		{
+			this->statusText = "Idle";
 		}
 	}
 	else if (command == "ExtendStep")
 	{
-		int minutes = data.is_object() && data["minutes"].is_number() ? data["minutes"].get<int>() : 5;
-		if (!this->controlRun || this->executionSteps.empty() || minutes < 1 || minutes > 240)
+		int minutes = data.contains("minutes") && data["minutes"].is_number() ? data["minutes"].get<int>() : -1;
+		if (!this->controlRun || this->executionSteps.empty())
 		{
-			message = "No schedule is running or invalid minutes (1-240)";
-			success = false;
+			fail("NOT_RUNNING", "No schedule is running");
+		}
+		else if (minutes < 1 || minutes > 240)
+		{
+			fail("OUT_OF_RANGE", "minutes must be 1-240");
+		}
+		else if (!expectedStepMatches())
+		{
+			fail("STEP_CHANGED", "The step has changed meanwhile");
 		}
 		else
 		{
 			// verlängert die laufende Rast: alle noch ausstehenden Zeiten wandern nach hinten
 			auto delta = std::chrono::minutes(minutes);
 			auto now = std::chrono::system_clock::now();
+			auto pos = this->executionSteps.find(this->currentMashStep);
+			bool inHold = pos != this->executionSteps.end() && pos->second->hold;
+			int mashStep = pos != this->executionSteps.end() ? pos->second->mashStepIndex : -1;
 			for (auto &[key, step] : this->executionSteps)
 			{
 				if (key >= this->currentMashStep)
@@ -3466,29 +4735,52 @@ string BrewEngine::processCommand(const string &payLoad)
 			}
 			for (auto &notification : this->notifications)
 			{
-				if (!notification->done && notification->timePoint > now)
+				// "x min nach Beginn der Haltezeit" der laufenden Rast bleibt, wenn die Haltezeit schon läuft
+				bool anchoredHere = inHold && notification->ref == "stepStart" && notification->stepIndex == mashStep;
+				if (!notification->done && notification->timePoint > now && !anchoredHere)
 				{
 					notification->timePoint += delta;
 				}
 			}
 			this->runningVersion++;
+			this->logEvent("step", "Step extended by " + to_string(minutes) + " min");
+			this->saveRunState(true);
 		}
 	}
 	else if (command == "SkipStep")
 	{
-		if (!this->skipStep())
+		if (!this->controlRun || this->executionSteps.empty())
 		{
-			message = "No schedule is running";
-			success = false;
+			fail("NOT_RUNNING", "No schedule is running");
+		}
+		else if (!expectedStepMatches())
+		{
+			fail("STEP_CHANGED", "The step has changed meanwhile");
+		}
+		else if (!this->skipStep())
+		{
+			fail("NOT_RUNNING", "No schedule is running");
 		}
 	}
 	else if (command == "StartStir")
 	{
-		this->startStir(data);
+		if (!this->stir_PIN)
+		{
+			fail("INVALID", "No stir/pump output configured");
+		}
+		else
+		{
+			this->startStir(data);
+		}
 	}
 	else if (command == "Stop")
 	{
+		bool wasRunning = this->controlRun;
 		this->stop();
+		if (wasRunning)
+		{
+			this->logEvent("stop", "Stopped");
+		}
 	}
 	else if (command == "StopStir")
 	{
@@ -3496,46 +4788,41 @@ string BrewEngine::processCommand(const string &payLoad)
 	}
 	else if (command == "GetMashSchedules")
 	{
-
 		json jSchedules = json::array({});
-
 		for (auto const &[key, val] : this->mashSchedules)
 		{
-			json jSchedule = val->to_json();
-			jSchedules.push_back(jSchedule);
+			jSchedules.push_back(val->to_json());
 		}
-
 		resultData = jSchedules;
 	}
-	else if (command == "SaveMashSchedule")
+	else if (command == "SaveMashSchedule" || command == "SetMashSchedule") // Set: Import, nicht speichern
 	{
-		this->setMashSchedule(data, true);
-
-		this->saveMashSchedules();
-	}
-	else if (command == "SetMashSchedule") // used by import function to set but not save
-	{
-		this->setMashSchedule(data, false);
+		try
+		{
+			this->setMashSchedule(data, command == "SaveMashSchedule");
+			if (command == "SaveMashSchedule")
+			{
+				this->saveMashSchedules();
+			}
+		}
+		catch (const std::exception &e)
+		{
+			fail("INVALID", e.what());
+		}
 	}
 	else if (command == "DeleteMashSchedule")
 	{
-		string deleteName = (string)data["name"];
-
+		string deleteName = data.contains("name") && data["name"].is_string() ? data["name"].get<string>() : "";
 		auto pos = this->mashSchedules.find(deleteName);
 
 		if (pos == this->mashSchedules.end())
 		{
-			message = "Schedule with name: " + deleteName + " not found";
-			success = false;
-		}
-		else if (this->controlRun && this->selectedMashScheduleName == deleteName)
-		{
-			message = "You cannot delete the running schedule!";
-			success = false;
+			fail("NOT_FOUND", "Schedule with name: " + deleteName + " not found");
 		}
 		else
 		{
-			delete pos->second; // früher Speicherleck
+			// der laufende Lauf nutzt eine Kopie, Löschen ist daher auch während des Laufs sicher
+			delete pos->second;
 			this->mashSchedules.erase(pos);
 			this->saveMashSchedules();
 		}
@@ -3552,8 +4839,13 @@ string BrewEngine::processCommand(const string &payLoad)
 			{"pidLoopTime", this->pidLoopTime},
 			{"stepInterval", this->stepInterval},
 			{"boostModeUntil", this->boostModeUntil},
+			{"boostOffsetK", this->boostOffsetK},
 			{"boilTemperature", this->boilTemperatureC},
 			{"boilPower", this->boilPowerPercent},
+			{"maxBoilMinutes", this->maxBoilMinutes},
+			{"maxRunHours", this->maxRunHours},
+			{"maxOvertimeMinutes", this->maxOvertimeMinutes},
+			{"kettleVolumeL", this->kettleVolumeL},
 		};
 	}
 	else if (command == "SavePIDSettings")
@@ -3561,13 +4853,19 @@ string BrewEngine::processCommand(const string &payLoad)
 		// erst alles prüfen, dann übernehmen (früher: Teilübernahme/Überlauf bei falschen Werten)
 		auto inRange = [&](const char *key, double lo, double hi)
 		{ return data.contains(key) && data[key].is_number() && data[key].get<double>() >= lo && data[key].get<double>() <= hi; };
+		auto optionalOk = [&](const char *key, double lo, double hi)
+		{ return !data.contains(key) || data[key].is_null() || inRange(key, lo, hi); };
 
 		if (!inRange("kP", 0, 1000) || !inRange("kI", 0, 1000) || !inRange("kD", 0, 1000) ||
 			!inRange("boilkP", 0, 1000) || !inRange("boilkI", 0, 1000) || !inRange("boilkD", 0, 1000) ||
-			!inRange("pidLoopTime", 5, 600) || !inRange("stepInterval", 10, 3600) || !inRange("boostModeUntil", 0, 100))
+			!inRange("pidLoopTime", 5, 600) || !inRange("stepInterval", 10, 3600) || !inRange("boostModeUntil", 0, 100) ||
+			!optionalOk("boilTemperature", 80, 105) || !optionalOk("boilPower", 10, 100) || !optionalOk("boostOffsetK", 1, 30) ||
+			!optionalOk("maxBoilMinutes", 30, 600) || !optionalOk("maxRunHours", 1, 24) || !optionalOk("maxOvertimeMinutes", 10, 600) ||
+			!optionalOk("kettleVolumeL", 0, 500))
 		{
-			message = "Invalid PID settings (kP/kI/kD 0-1000, pidLoopTime 5-600, stepInterval 10-3600, boostModeUntil 0-100)";
-			success = false;
+			fail("OUT_OF_RANGE", "Invalid PID settings (kP/kI/kD 0-1000, pidLoopTime 5-600, stepInterval 10-3600, boostModeUntil 0-100, "
+								 "boilTemperature 80-105, boilPower 10-100, boostOffsetK 1-30, maxBoilMinutes 30-600, maxRunHours 1-24, "
+								 "maxOvertimeMinutes 10-600, kettleVolumeL 0-500)");
 		}
 		else
 		{
@@ -3580,34 +4878,73 @@ string BrewEngine::processCommand(const string &payLoad)
 			this->pidLoopTime = (uint16_t)data["pidLoopTime"].get<double>();
 			this->stepInterval = (uint16_t)data["stepInterval"].get<double>();
 			this->boostModeUntil = (uint8_t)data["boostModeUntil"].get<double>();
-			// Kochparameter optional (ältere Weboberflächen senden sie nicht)
+			// optionale Felder (ältere Weboberflächen senden sie nicht)
 			if (inRange("boilTemperature", 80, 105))
-			{
 				this->boilTemperatureC = (float)data["boilTemperature"].get<double>();
-			}
 			if (inRange("boilPower", 10, 100))
-			{
 				this->boilPowerPercent = (uint8_t)data["boilPower"].get<double>();
-			}
+			if (inRange("boostOffsetK", 1, 30))
+				this->boostOffsetK = (uint8_t)data["boostOffsetK"].get<double>();
+			if (inRange("maxBoilMinutes", 30, 600))
+				this->maxBoilMinutes = (uint16_t)data["maxBoilMinutes"].get<double>();
+			if (inRange("maxRunHours", 1, 24))
+				this->maxRunHours = (uint8_t)data["maxRunHours"].get<double>();
+			if (inRange("maxOvertimeMinutes", 10, 600))
+				this->maxOvertimeMinutes = (uint16_t)data["maxOvertimeMinutes"].get<double>();
+			if (inRange("kettleVolumeL", 0, 500))
+				this->kettleVolumeL = (uint16_t)data["kettleVolumeL"].get<double>();
 			this->savePIDSettings();
 		}
 	}
 	else if (command == "GetTempSettings")
 	{
-		// Convert sensors to json
+		std::lock_guard<std::recursive_mutex> sensorLock(this->sensorMutex);
 		json jSensors = json::array({});
-
 		for (auto const &[key, val] : this->sensors)
 		{
-			json jSensor = val->to_json();
-			jSensors.push_back(jSensor);
+			jSensors.push_back(val->to_json());
 		}
-
 		resultData = jSensors;
 	}
 	else if (command == "SaveTempSettings")
 	{
-		this->saveTempSensorSettings(data);
+		// Pflichtangaben und Grenzen prüfen, bevor etwas übernommen wird
+		json list = jCommand.contains("data") ? jCommand["data"] : json();
+		string invalid;
+		if (!list.is_array())
+		{
+			invalid = "Temp settings must be an array";
+		}
+		else
+		{
+			for (auto &jSensor : list)
+			{
+				if (!jSensor.is_object() || !jSensor.contains("id") || !jSensor["id"].is_string())
+				{
+					invalid = "Each sensor needs an id";
+				}
+				else if (jSensor.contains("compensateAbsolute") && jSensor["compensateAbsolute"].is_number() && !safety::offsetValid(jSensor["compensateAbsolute"].get<float>()))
+				{
+					invalid = "compensateAbsolute must be within ±10 K";
+				}
+				else if (jSensor.contains("compensateRelative") && jSensor["compensateRelative"].is_number() && !safety::factorValid(jSensor["compensateRelative"].get<float>()))
+				{
+					invalid = "compensateRelative must be within 0.8-1.2";
+				}
+			}
+		}
+		if (!invalid.empty())
+		{
+			fail("OUT_OF_RANGE", invalid);
+		}
+		else
+		{
+			this->saveTempSensorSettings(list);
+			if (this->controlRun)
+			{
+				this->logEvent("sensor", "Sensor settings changed during the run");
+			}
+		}
 	}
 	else if (command == "DetectTempSensors")
 	{
@@ -3615,35 +4952,22 @@ string BrewEngine::processCommand(const string &payLoad)
 	}
 	else if (command == "GetHeaterSettings")
 	{
-		// Convert heaters to json
 		json jHeaters = json::array({});
-
 		for (auto const &heater : this->heaters)
 		{
-			json jHeater = heater->to_json();
-			jHeaters.push_back(jHeater);
+			jHeaters.push_back(heater->to_json());
 		}
-
 		resultData = jHeaters;
 	}
 	else if (command == "SaveHeaterSettings")
 	{
-		if (this->controlRun)
+		try
 		{
-			message = "You cannot save heater settings while running!";
-			success = false;
+			this->saveHeaterSettings(jCommand.contains("data") ? jCommand["data"] : json());
 		}
-		else
+		catch (const std::exception &e)
 		{
-			try
-			{
-				this->saveHeaterSettings(data);
-			}
-			catch (const std::exception &e)
-			{
-				message = e.what();
-				success = false;
-			}
+			fail("INVALID", e.what());
 		}
 	}
 	else if (command == "GetWifiSettings")
@@ -3686,32 +5010,49 @@ string BrewEngine::processCommand(const string &payLoad)
 			{"stackFreeMin", jStacks},
 			{"heapFree", esp_get_free_heap_size()},
 			{"heapFreeMin", esp_get_minimum_free_heap_size()},
+			{"uptime", (int64_t)(esp_timer_get_time() / 1000000)},
+			{"resetReason", this->resetReason},
 		};
 	}
 	else if (command == "GetSystemSettings")
 	{
+		// gespeicherte Werte anzeigen (gelten nach dem Neustart), nicht die gerade aktiven
 		resultData = {
-			{"onewirePin", this->oneWire_PIN},
-			{"displaySclPin", this->displayScl_PIN},
-			{"displaySdaPin", this->displaySda_PIN},
+			{"onewirePin", this->settingsManager->Read("onewirePin", (uint16_t)CONFIG_ONEWIRE)},
+			{"displaySclPin", this->settingsManager->Read("displaySclPin", (uint16_t)CONFIG_DISPLAY_SCL)},
+			{"displaySdaPin", this->settingsManager->Read("displaySdaPin", (uint16_t)CONFIG_DISPLAY_SDA)},
 			{"displayAddress", this->displayAddress},
-			// gespeicherte Werte anzeigen (gelten nach dem Neustart), nicht die gerade aktiven
-			{"stirPin", this->settingsManager->Read("stirPin", (uint16_t)this->stir_PIN)},
-			{"stirButtonPin", this->stirButton_PIN},
-			{"scheduleButtonPin", this->scheduleButton_PIN},
-			{"nextScheduleButtonPin", this->nextScheduleButton_PIN},
-			{"buzzerPin", this->settingsManager->Read("buzzerPin", (uint16_t)this->buzzer_PIN)},
+			{"stirPin", this->settingsManager->Read("stirPin", (uint16_t)CONFIG_STIR)},
+			{"stirButtonPin", this->settingsManager->Read("stirButtonPin", (uint16_t)CONFIG_STIR_BUTTON)},
+			{"scheduleButtonPin", this->settingsManager->Read("schedButtonPin", (uint16_t)CONFIG_SCHEDULE_BUTTON)},
+			{"nextScheduleButtonPin", this->settingsManager->Read("nextSchedBtnPin", (uint16_t)CONFIG_NEXT_SCHEDULE_BUTTON)},
+			{"buzzerPin", this->settingsManager->Read("buzzerPin", (uint16_t)CONFIG_BUZZER)},
 			{"buzzerTime", this->buzzerTime},
-			{"invertOutputs", this->settingsManager->Read("invertOutputs", (bool)this->invertOutputs)},
+			{"invertOutputs", this->polarityConfirmed ? this->settingsManager->Read("invertOutputs", (bool)this->invertOutputs) : (bool)this->invertOutputs},
+			{"outputPolarityConfirmed", this->polarityConfirmed},
 			{"mqttUri", this->mqttUri},
 			{"temperatureScale", this->temperatureScale},
 			{"recoveryAvailable", esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL) != NULL},
+			{"appHeatAllowed", this->appHeatAllowed},
+			{"heatRequiresPump", this->heatRequiresPump},
+			{"apiPin", this->apiPin.empty() ? "" : "********"},
+			{"apiPinSet", !this->apiPin.empty()},
+			{"acceptDefaultApPassword", this->acceptDefaultApPassword},
+			{"configFault", this->configFault.empty() ? json(nullptr) : json(this->configFault)},
+			{"pinWarnings", this->pinWarnings},
 		};
 	}
 	else if (command == "SaveSystemSettings")
 	{
-		this->saveSystemSettingsJson(data);
-		message = "Please restart device for changes to have effect!";
+		string error = this->saveSystemSettingsJson(data);
+		if (!error.empty())
+		{
+			fail("INVALID", error);
+		}
+		else
+		{
+			message = "Please restart device for changes to have effect!";
+		}
 	}
 	else if (command == "Reboot")
 	{
@@ -3729,31 +5070,35 @@ string BrewEngine::processCommand(const string &payLoad)
 
 		if (message.find("Error") != std::string::npos)
 		{
-			success = false;
+			fail("OTHER", message);
 		}
 		else
 		{
 			xTaskCreate(&this->reboot, "reboot_task", 3072, this, 5, NULL);
 		}
 	}
+	else
+	{
+		fail("INVALID", "Unknown command " + command);
+	}
 
 	if (this->settingsManager->WriteErrors != writeErrorsBefore)
 	{
 		// früher meldete die Oberfläche "gespeichert", obwohl NVS voll/defekt war
-		success = false;
-		message = "Settings could not be saved to flash (NVS)";
+		fail("NVS_ERROR", "Settings could not be saved to flash (NVS)");
 	}
 
-	json jResultPayload;
-	jResultPayload["data"] = resultData;
-	jResultPayload["success"] = success;
+	string resultPayload = reply(resultData, success, message, code);
 
-	if (message != "")
+	if (!readOnly && !requestId.empty())
 	{
-		jResultPayload["message"] = message;
+		std::lock_guard<std::mutex> apiLock(this->apiMutex);
+		this->requestCache.emplace_back(requestId, resultPayload);
+		while (this->requestCache.size() > 16)
+		{
+			this->requestCache.pop_front();
+		}
 	}
-
-	string resultPayload = jResultPayload.dump(-1, ' ', false, json::error_handler_t::replace);
 
 	return resultPayload;
 }
@@ -3823,16 +5168,19 @@ httpd_handle_t BrewEngine::startWebserver(void)
 
 void BrewEngine::logRemote(const string &message)
 {
-	if (this->mqttEnabled)
+	if (!this->mqttEnabled)
 	{
-		string iso_datetime = this->to_iso_8601(std::chrono::system_clock::now());
-		json jPayload;
-		jPayload["time"] = iso_datetime;
-		jPayload["level"] = "Debug";
-		jPayload["message"] = message;
-		string payload = jPayload.dump(-1, ' ', false, json::error_handler_t::replace);
-
-		esp_mqtt_client_enqueue(this->mqttClient, this->mqttTopicLog.c_str(), payload.c_str(), 0, 1, 1, true);
+		return;
+	}
+	json jPayload;
+	jPayload["time"] = this->to_iso_8601(std::chrono::system_clock::now());
+	jPayload["level"] = "Info";
+	jPayload["message"] = message;
+	// nur einreihen; gesendet wird im Messtask ohne stateMutex
+	std::lock_guard<std::mutex> lock(this->mqttMutex);
+	if (this->mqttQueue.size() < 30)
+	{
+		this->mqttQueue.emplace_back(this->mqttTopicLog, jPayload.dump(-1, ' ', false, json::error_handler_t::replace));
 	}
 }
 
@@ -3848,6 +5196,24 @@ esp_err_t BrewEngine::indexGetHandler(httpd_req_t *req)
 	extern const unsigned char index_html_start[] asm("_binary_index_html_gz_start");
 	extern const unsigned char index_html_end[] asm("_binary_index_html_gz_end");
 	const size_t index_html_size = (index_html_end - index_html_start);
+
+	// ETag aus dem Firmware-Hash: nach einem Update lädt der Browser die neue Oberfläche sicher neu,
+	// sonst reicht eine 304-Antwort (spart ~100 KB über schwaches WLAN)
+	static char etag[24] = {0};
+	if (etag[0] == 0)
+	{
+		char sha[17] = {0};
+		esp_app_get_elf_sha256(sha, sizeof(sha));
+		snprintf(etag, sizeof(etag), "\"%s\"", sha);
+	}
+	httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+	httpd_resp_set_hdr(req, "ETag", etag);
+	if (getHeader(req, "If-None-Match") == etag)
+	{
+		httpd_resp_set_status(req, "304 Not Modified");
+		httpd_resp_send(req, NULL, 0);
+		return ESP_OK;
+	}
 	httpd_resp_set_type(req, "text/html");
 	httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
 	httpd_resp_send(req, (const char *)index_html_start, index_html_size);
@@ -4066,7 +5432,7 @@ esp_err_t BrewEngine::apiPostHandler(httpd_req_t *req)
 	string commandResult;
 	try
 	{
-		commandResult = mainInstance->processCommand(stringBuffer); // sperrt selbst
+		commandResult = mainInstance->processCommand(stringBuffer, getHeader(req, "X-Brew-Pin")); // sperrt selbst
 	}
 	catch (const std::exception &e)
 	{
@@ -4096,7 +5462,7 @@ esp_err_t BrewEngine::apiOptionsHandler(httpd_req_t *req)
 		setCorsHeaders(req);
 		httpd_resp_set_hdr(req, "Access-Control-Max-Age", "600");
 		httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "POST, OPTIONS");
-		httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+		httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, X-Brew-Pin");
 		httpd_resp_set_status(req, "204 No Content");
 	}
 	else

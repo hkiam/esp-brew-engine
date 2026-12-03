@@ -41,13 +41,32 @@ off and block heating requests from the app until the app itself switches heatin
 
 ## Safety and boil
 
-- Heating only with a valid temperature reading; overtemperature cut-off at 110 °C; PID watchdog.
-- Plausibility checks: no temperature rise at full power for 10 min (sensor outside the kettle,
-  kettle empty) or rising temperature without heating (relay/SSR stuck) stop the program with an alarm.
-- The schedule is put on hold while there is no valid temperature reading.
+- **Output polarity must be confirmed:** after a firmware update or factory reset, open the system
+  settings, check "Invert outputs" for your wiring and save once. Until then heater, stirrer and buzzer
+  pins stay high-impedance and start is refused (a wrong polarity would heat at full power from boot).
+- Pin check at boot and on save: duplicate pins, flash pins (6-11), UART0 (1, 3) and input-only pins
+  (34-39) as output are refused; affected outputs stay off. Strapping pins (2, 5, 12, 15) only warn.
+- Heating only with a valid temperature reading. Per-sensor filter (DS18B20 85 °C/0 °C/−127 error values,
+  unconfirmed jumps > 15 K), a failed read of any control sensor gives no average; control sensors that
+  differ by more than 10 K for 2 min stop the program (`SENSOR_SPREAD`). Compensation is limited
+  (±10 K, factor 0.8-1.2) and applied in °C.
+- Overtemperature: boiling point + 8 K (max. 110 °C) on the hottest control sensor.
+- Time limits: max. boil time (boil-dry protection), max. run time without a schedule, max. overtime
+  (at least twice the expected heat-up time from the kettle volume).
+- Plausibility checks: no rise at full power (also with fixed power/app power), rising temperature
+  without heating (relay/SSR stuck), frozen reading at high power.
+- Task watchdog with panic (10 s); after any restart the run can be resumed, the controller never heats
+  on its own after a reboot.
+- After a safety shutdown the fault must be acknowledged before the next start; alarms repeat on the
+  buzzer every 30 s until acknowledged (max. 20 min). Relays switch at most every 5 s.
+- Optional pump interlock (heat only while the stirrer/pump output is on).
+- Optional API PIN (`X-Brew-Pin`; Stop always works without PIN) and a warning when the access point
+  still uses the public default password.
 - Boil: set the boiling point (lower at altitude, about −1 °C per 300 m) and the boil power in the
-  PID settings. Steps with a target at or above the boiling point use the fixed boil power once the
-  temperature is within 1 K of the boiling point.
+  PID settings. Full power up to boiling point − 1 K, then the fixed boil power, latched until the
+  temperature drops below boiling point − 3 K (no full-power burst after hop additions).
+
+Details: [docs/API.md](docs/API.md), [docs/REVIEW-2026-12.md](docs/REVIEW-2026-12.md).
 
 ## Web interface
 
@@ -64,10 +83,16 @@ bottom navigation on phones) and is served by the controller itself, it needs no
   persistent alarm dialog on every page; due notifications are shown as dialog with sound, speech and
   vibration. The status chip in the title bar shows temperature and state on every page; a banner
   appears when the controller cannot be reached (HTTP errors count as connection loss).
-- **Safety lock:** reboot, factory reset, recovery, sensor detection and saving temperature/system
-  settings are refused by the firmware while a program is running (and disabled in the UI).
+- **Safety lock:** reboot, factory reset, recovery, sensor detection, saving system/heater settings
+  and clearing the log are refused by the firmware while a program is running (and disabled in the UI).
 - **Schedules:** overview cards with temperature profile, editor with step and notification lists,
   reordering, duplicate, unsaved-changes warning; the running schedule cannot be deleted.
+- **Brew day:** notification queue with acknowledgement (shared by all devices), alarm sound and
+  screen wake lock, kettle view for a phone next to the kettle (`/kettle`), stale data indicator,
+  start from any rest, resume dialog after a restart, confirmation steps (mash-in, end of rest),
+  notifications relative to a rest start/end (e.g. hop additions "15 min before boil end"),
+  pump on/off per rest, follow-up schedule, brew log with CSV export.
+- **Recipe import** with strike temperature and hop additions relative to the boil end.
 
 ### Screenshots
 
@@ -152,7 +177,10 @@ Uses the standard PCF8574 backpack pin mapping.
 ## Attaching buttons 
 Added three configurable, debounced, active-low button inputs:
 - Defaulted to GPIO 13: toggles stirring.
-- Defaulted to GPIO 14: starts/stops the last selected schedule.
+- Defaulted to GPIO 14 (schedule button):
+  - long press (2 s): starts the selected schedule, or stops the running program;
+  - short press: confirms a pending confirmation step, otherwise acknowledges notifications and a
+    safety fault; while the Grainfather app is connected it acts as the SET button of the G30.
 - Defaulted to GPIO 26: advances to the next schedule in the dropdown list.
 - Internal pull-ups are enabled; wire each momentary button between its GPIO and GND.
 - Set button pin to 0 to disable it.
@@ -163,5 +191,4 @@ Added three configurable, debounced, active-low button inputs:
 
 ## Planned Features (possible)
 - Backup and Restore config data.
-- Resume maish from custom timepoint.
 - Dns server so when in AP mode the resolving the hostname works.

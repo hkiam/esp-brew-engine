@@ -2,6 +2,7 @@
 //   c++ -std=c++20 -I.. plausibility_test.cpp -o plausibility_test && ./plausibility_test
 #include "plausibility.h"
 
+#include <cmath>
 #include <cstdio>
 
 static int failures = 0, checks = 0;
@@ -87,6 +88,42 @@ int main()
         std::string f;
         for (int t = 0; t < 3600 && f.empty(); t++)
             f = m.check((int64_t)t * 1000000, 66.0, 66.0, (t / 30) % 2 ? 100 : 0, 100);
+        CHECK(f.empty());
+    }
+    {
+        std::puts("Feste Leistung (Override/App), Fühler außerhalb, knapp unter dem Ziel");
+        PlausibilityMonitor m;
+        std::string f;
+        for (int t = 0; t < 700 && f.empty(); t++)
+            f = m.check((int64_t)t * 1000000, 21.0 + (t % 2) * 0.0625, 23.0, 100, 100, true);
+        CHECK(!f.empty());
+        CHECK(std::string(m.lastCode()) == "NO_RISE");
+    }
+    {
+        std::puts("Feste Leistung ohne Ziel (NaN) wird geprüft");
+        PlausibilityMonitor m;
+        std::string f;
+        for (int t = 0; t < 700 && f.empty(); t++)
+            f = m.check((int64_t)t * 1000000, 30.0 + (t % 2) * 0.0625, NAN, 100, 100, true);
+        CHECK(!f.empty());
+    }
+    {
+        std::puts("Eingefrorener Messwert 4 K unter dem Ziel");
+        PlausibilityMonitor m;
+        std::string f;
+        int t = 0;
+        for (; t < 1200 && f.empty(); t++)
+            f = m.check((int64_t)t * 1000000, 62.0, 66.0, 100, 100);
+        CHECK(!f.empty());
+        CHECK(std::string(m.lastCode()) == "SENSOR_FROZEN");
+        CHECK(t > 590 && t < 610);
+    }
+    {
+        std::puts("Rauschender Messwert 4 K unter dem Ziel: kein Einfrieren");
+        PlausibilityMonitor m;
+        std::string f;
+        for (int t = 0; t < 1200 && f.empty(); t++)
+            f = m.check((int64_t)t * 1000000, 62.0 + ((t / 20) % 2) * 0.0625, 66.0, 100, 100);
         CHECK(f.empty());
     }
     std::printf("%d/%d Prüfungen bestanden\n", checks - failures, checks);

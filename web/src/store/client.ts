@@ -5,35 +5,37 @@ import { ref } from "vue";
 
 const defaultClientSettings: IClientSettings = {
   beepEnabled: true,
-  beepVolume: 0.5,
+  beepVolume: 0.7,
   speechEnabled: false,
   speechVolume: 0.5,
   speechRate: 0.7,
   voiceUri: null,
   darkMode: true,
+  keepAwake: false,
 };
 
 export const useClientStore = () => {
   const innerStore = defineStore("client", () => {
     const clientSettingsLoaded = ref(false);
-    const clientSettings = ref<IClientSettings>(defaultClientSettings);
+    const clientSettings = ref<IClientSettings>({ ...defaultClientSettings });
 
     async function getLocalSettings() {
-      const jsonSettings = localStorage.getItem("clientSettings");
-
-      if (jsonSettings != null) {
-        clientSettings.value = JSON.parse(jsonSettings);
-      } else {
-        clientSettings.value = defaultClientSettings;
+      try {
+        const jsonSettings = localStorage.getItem("clientSettings");
+        // ältere gespeicherte Einstellungen um neue Felder ergänzen
+        clientSettings.value = jsonSettings != null ? { ...defaultClientSettings, ...JSON.parse(jsonSettings) } : { ...defaultClientSettings };
+      } catch {
+        clientSettings.value = { ...defaultClientSettings };
       }
-
       clientSettingsLoaded.value = true;
     }
 
     async function saveLocalSettings() {
-      const jsonSettings = JSON.stringify(clientSettings.value);
-
-      localStorage.setItem("clientSettings", jsonSettings);
+      try {
+        localStorage.setItem("clientSettings", JSON.stringify(clientSettings.value));
+      } catch {
+        /* Speicher gesperrt (privater Modus): gilt dann nur bis zum Neuladen */
+      }
     }
 
     return {

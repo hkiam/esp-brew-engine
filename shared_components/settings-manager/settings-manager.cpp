@@ -61,6 +61,33 @@ void SettingsManager::FactoryReset()
     ESP_LOGI(TAG, "FactoryReset: Done");
 }
 
+bool SettingsManager::Exists(const string &name)
+{
+    if (!this->opened)
+    {
+        return false;
+    }
+    nvs_type_t type;
+    return nvs_find_key(this->nvsHandle, name.c_str(), &type) == ESP_OK;
+}
+
+void SettingsManager::Erase(const string &name)
+{
+    if (!this->opened)
+    {
+        return;
+    }
+    esp_err_t err = nvs_erase_key(this->nvsHandle, name.c_str());
+    if (err == ESP_OK)
+    {
+        this->commit();
+    }
+    else if (err != ESP_ERR_NVS_NOT_FOUND)
+    {
+        this->writeFailed(name, err);
+    }
+}
+
 void SettingsManager::commit()
 {
     esp_err_t err = nvs_commit(this->nvsHandle);

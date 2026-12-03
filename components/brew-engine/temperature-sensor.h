@@ -3,6 +3,7 @@
 
 #include "nlohmann_json.hpp"
 #include "json-util.h"
+#include "safety.h"
 
 using namespace std;
 using json = nlohmann::json;
@@ -21,7 +22,8 @@ public:
     float lastTemp = 0;
     ds18b20_device_handle_t handle = NULL;
     uint8_t failCount = 0; // aufeinanderfolgende Lesefehler (Laufzeit)
-    float lastRawC = NAN;  // letzter Rohwert des DS18B20 in °C (85-°C-Filter)
+    float lastRawC = NAN;  // letzter gültiger Rohwert des DS18B20 in °C
+    safety::SensorFilter filter; // verwirft 85/0/-127 und unbestätigte Sprünge
 
     json to_json()
     {
@@ -34,7 +36,8 @@ public:
         jSensor["connected"] = this->connected;
         jSensor["compensateAbsolute"] = this->compensateAbsolute;
         jSensor["compensateRelative"] = this->compensateRelative;
-        jSensor["lastTemp"] = (double)((int)(this->lastTemp * 10)) / 10; // round float to 0.1 for display
+        jSensor["lastTemp"] = std::round(this->lastTemp * 10) / 10.0; // 0.1 für die Anzeige
+        jSensor["rawTemp"] = std::isfinite(this->lastRawC) ? json(std::round(this->lastRawC * 100) / 100.0) : json(nullptr); // °C, unkompensiert
 
         return jSensor;
     };
@@ -52,6 +55,9 @@ public:
         // früher nur bei Gleitkommawerten übernommen: ganzzahlige Eingaben (z. B. 1) gingen verloren
         this->compensateAbsolute = jsonutil::optNumber<float>(jsonData, "compensateAbsolute", 0.0f);
         this->compensateRelative = jsonutil::optNumber<float>(jsonData, "compensateRelative", 1.0f);
+        // begrenzen: ein Tippfehler (z. B. Faktor 10) darf die Messung nicht unbrauchbar machen
+        this->compensateAbsolute = safety::clampOffset(this->compensateAbsolute);
+        this->compensateRelative = safety::clampFactor(this->compensateRelative);
 
         // will be set by detection
         this->connected = false;

@@ -4,207 +4,228 @@
  *
  * Sicherheitsregeln für diese Seite:
  *  - Kein Befehl wird implizit gesendet (kein Debounce, kein Senden beim Verlassen eines Felds).
- *    Entwürfe (Sollwert, Leistung) gehen erst mit "Übernehmen" raus.
- *  - Stop/Überspringen nur mit Bestätigung, die die Folgen nennt.
+ *    Entwürfe (Sollwert, Leistung) gehen erst mit "Übernehmen" raus; leere oder ungültige Eingaben
+ *    werden nie als 0 gesendet.
+ *  - Stop/Überspringen/Quittieren nur mit Bestätigung, die die Folgen nennt. Überspringen und
+ *    Verlängern senden die Rast, die beim Tippen angezeigt war (expectedStep).
  *  - Während ein Befehl läuft, sind alle Befehlsknöpfe gesperrt (kein Doppelklick).
- *  - Bei Verbindungsverlust werden die Werte als veraltet markiert und Befehle gesperrt
+ *  - Veraltete Daten (> 6 s ohne Data): Werte grau, Countdowns stehen, Befehle gesperrt
  *    (Stop bleibt bedienbar, der Versuch schadet nicht).
- *  - Start ist ohne gültigen Messwert oder ohne Sollwert (manuell) nicht möglich.
+ *  - Start ist gesperrt, solange ein Grund dagegen spricht; die Gründe werden alle genannt.
+ *  - Rastenliste und Fortschritt kommen aus dem LAUFENDEN Plan der Engine.
  */
+import NumberField from "@/components/NumberField.vue";
 import TempGauge from "@/components/TempGauge.vue";
-import BoostStatus from "@/enums/BoostStatus";
+import { formatDuration, formatTemp, useBrewCommands, useBrewDisplay } from "@/composables/useBrew";
 import TemperatureScale from "@/enums/TemperatureScale";
 import { unlockAudio } from "@/helpers/alerts";
+import { apiErrorText } from "@/helpers/apiErrors";
+import { askConfirm } from "@/helpers/confirm";
+import { maxTargetFor } from "@/helpers/number";
+import { buildRunningTimeline } from "@/helpers/timeline";
+import { toast } from "@/helpers/toast";
+import { setKeepAwake, wakeState } from "@/helpers/wakeLock";
 import WebConn, { connectionOk } from "@/helpers/webConn";
 import type { IMashSchedule } from "@/interfaces/IMashSchedule";
 import { useAppStore } from "@/store/app";
+import { useClientStore } from "@/store/client";
+import type { IBrewEvent } from "@/store/live";
 import { useLiveStore } from "@/store/live";
 import {
   mdiAlertOctagon,
+  mdiBellAlertOutline,
+  mdiBellCheckOutline,
   mdiBellOutline,
   mdiBluetooth,
   mdiCheck,
   mdiCheckCircle,
   mdiClose,
+  mdiDeleteSweepOutline,
+  mdiDownload,
   mdiFlagCheckered,
   mdiFlash,
+  mdiHandBackRight,
   mdiMinus,
+  mdiMonitorScreenshot,
   mdiPause,
   mdiPlay,
   mdiPlus,
+  mdiRestore,
+  mdiShieldAlert,
   mdiSkipNext,
   mdiStop,
   mdiThermometerAlert,
   mdiTimerPlusOutline,
+  mdiWaterPump,
 } from "@mdi/js";
-import { Chart as ChartJS, Filler, LineElement, LinearScale, PointElement, TimeScale, Tooltip } from "chart.js";
+import { Chart as ChartJS, Decimation, Filler, LineElement, LinearScale, PointElement, TimeScale, Tooltip } from "chart.js";
 import "chartjs-adapter-dayjs-4";
 import annotationPlugin from "chartjs-plugin-annotation";
-import { computed, inject, onMounted, ref, watch } from "vue";
+import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue";
 import { Line } from "vue-chartjs";
 import { useI18n } from "vue-i18n";
+import { useRoute } from "vue-router";
 import { useTheme } from "vuetify";
 
 defineOptions({ name: "Control" });
 
 const { t, te } = useI18n({ useScope: "global" });
-const webConn = inject<WebConn>("webConn");
+const webConn = inject<WebConn>("webConn")!;
 const appStore = useAppStore();
+const clientStore = useClientStore();
 const live = useLiveStore();
 const theme = useTheme();
+const route = useRoute();
+const brew = useBrewCommands();
+const display = useBrewDisplay();
+const { busy, canCommand, send } = brew;
 
-ChartJS.register(Tooltip, PointElement, LineElement, TimeScale, LinearScale, Filler, annotationPlugin);
+ChartJS.register(Tooltip, PointElement, LineElement, TimeScale, LinearScale, Filler, Decimation, annotationPlugin);
 
 const isF = computed(() => appStore.temperatureScale === TemperatureScale.Fahrenheit);
-const maxTemp = computed(() => (isF.value ? 230 : 110));
-const unit = computed(() => appStore.tempUnit);
+const maxTemp = computed(() => maxTargetFor(isF.value));
+const unit = display.unit;
+const effectiveTarget = display.effectiveTarget;
 const round1 = (v: number) => Math.round(v * 10) / 10;
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
-
-// ------------------------------------------------------------------ Befehle
-const busy = ref(false);
-const snackbar = ref(false);
-const snackbarText = ref("");
-const snackbarColor = ref("error");
-
-const toast = (text: string, color = "success") => {
-  snackbarText.value = text;
-  snackbarColor.value = color;
-  snackbar.value = true;
-};
-
-const canCommand = computed(() => !busy.value && connectionOk.value);
-
-const send = async (command: string, data: any = null, okText?: string) => {
-  if (busy.value) {
-    return false;
-  }
-  busy.value = true;
-  try {
-    const r = await webConn!.doPostRequest({ command, data });
-    if (!r.success) {
-      toast(r.message || t("control.command_failed"), "error");
-      return false;
-    }
-    if (okText) {
-      toast(okText);
-    }
-    return true;
-  } finally {
-    busy.value = false;
-    live.pollNow();
-  }
-};
-
-// Bestätigungsdialog mit klaren Folgen
-interface IConfirm {
-  title: string;
-  text: string;
-  action: string;
-  color: string;
-  run: () => void;
-}
-const confirm = ref<IConfirm | null>(null);
-const confirmOpen = ref(false);
-const ask = (c: IConfirm) => {
-  confirm.value = c;
-  confirmOpen.value = true;
-};
-const confirmRun = () => {
-  confirmOpen.value = false;
-  confirm.value?.run();
-};
+const offline = computed(() => !connectionOk.value || live.stale);
 
 // ------------------------------------------------------------------ Start (Plan oder manuell)
 const mode = ref<"plan" | "manual">("plan");
 const selectedSchedule = ref<IMashSchedule | null>(null);
-const manualTarget = ref<number>(isF.value ? 149 : 65);
+// null = Eingabe leer/ungültig (wird nie gesendet)
+const manualTarget = ref<number | null>(isF.value ? 149 : 65);
+const startStep = ref<number>(0);
 
-const scheduleMinutes = (s: IMashSchedule) => s.steps.reduce((sum, st) => sum + (st.stepTime || 0) + (st.time || 0), 0);
+const sortedSteps = (s: IMashSchedule | null) => (s == null ? [] : [...s.steps].sort((a, b) => a.index - b.index));
+const scheduleMinutes = (s: IMashSchedule, from = 0) =>
+  sortedSteps(s)
+    .slice(from)
+    .reduce((sum, st) => sum + (st.stepTime || 0) + (st.time || 0), 0);
 const formatMinutes = (m: number) => {
   const h = Math.floor(m / 60);
   const min = Math.round(m % 60);
-  return h > 0 ? `${h} h ${String(min).padStart(2, "0")} min` : `${min} min`;
+  return h > 0 ? t("general.hours_minutes", { h, m: String(min).padStart(2, "0") }) : t("general.minutes_short", { m: min });
 };
 const scheduleSubtitle = (s: IMashSchedule) => `${t("control.steps_count", { n: s.steps.length }, s.steps.length)} · ${formatMinutes(scheduleMinutes(s))}`;
+const startStepItems = computed(() => sortedSteps(selectedSchedule.value).map((st, i) => ({ title: `${i + 1}. ${st.name || t("control.this_step")} (${formatTemp(st.temperature)} ${unit.value})`, value: i })));
 
-const startBlockReason = computed(() => {
-  if (!connectionOk.value) {
-    return t("control.block_offline");
+watch(selectedSchedule, () => {
+  startStep.value = 0;
+});
+
+// Vorwahl über die Adresse (z. B. "Folgeplan starten…" nach Programmende): nur vorwählen, nie starten
+const applyQuerySchedule = () => {
+  const name = route.query.schedule;
+  if (typeof name !== "string" || name === "" || live.running) {
+    return;
+  }
+  const s = appStore.mashSchedules.find((x) => x.name === name);
+  if (s) {
+    mode.value = "plan";
+    selectedSchedule.value = s;
+  }
+};
+watch(() => [route.query.schedule, appStore.mashSchedules], applyQuerySchedule, { immediate: true });
+
+// gespeicherte Pläne neu geladen: Auswahl auf das neue Objekt umhängen (bzw. aufheben, wenn gelöscht)
+watch(
+  () => appStore.mashSchedules,
+  (list) => {
+    if (selectedSchedule.value != null) {
+      selectedSchedule.value = list.find((s) => s.name === selectedSchedule.value?.name) ?? null;
+    }
+  },
+);
+
+interface IBlockReason {
+  key: string;
+  text: string;
+  icon?: string;
+}
+// alle Gründe, die gegen einen Start sprechen (nicht nur der erste)
+const startBlockReasons = computed<Array<IBlockReason>>(() => {
+  const r: Array<IBlockReason> = [];
+  if (!connectionOk.value || live.stale) {
+    r.push({ key: "offline", text: t("control.block_offline") });
+  }
+  if (!appStore.systemSettingsLoaded) {
+    r.push({ key: "settings", text: t("control.block_settings") });
+  }
+  if (live.faultOpen) {
+    r.push({ key: "fault", text: t("control.block_fault", { reason: display.faultText.value }), icon: mdiAlertOctagon });
+  }
+  if (live.configFault) {
+    r.push({ key: "config", text: t("control.block_config", { reason: live.configFault }), icon: mdiShieldAlert });
+  }
+  if (live.resume != null || live.status === "Resumable") {
+    r.push({ key: "resume", text: t("control.block_resume"), icon: mdiRestore });
   }
   if (live.sensorFault) {
-    return t("control.block_sensor");
+    r.push({ key: "sensor", text: t("control.block_sensor"), icon: mdiThermometerAlert });
   }
   if (mode.value === "plan" && selectedSchedule.value == null) {
-    return t("control.block_no_plan");
+    r.push({ key: "plan", text: t("control.block_no_plan") });
   }
-  if (mode.value === "manual" && !(manualTarget.value > 0 && manualTarget.value <= maxTemp.value)) {
-    return t("control.invalid_target", { max: maxTemp.value });
+  if (mode.value === "manual" && manualTarget.value == null) {
+    r.push({ key: "target", text: t("control.invalid_target", { max: maxTemp.value }) });
   }
-  return null;
+  return r;
 });
 
 const start = async () => {
   unlockAudio();
-  if (startBlockReason.value || busy.value) {
+  if (startBlockReasons.value.length > 0 || busy.value) {
     return;
   }
   live.resetLog();
   if (mode.value === "manual") {
+    const target = manualTarget.value;
+    if (target == null) {
+      return;
+    }
     // Sollwert zuerst setzen; schlägt das fehl, wird nicht gestartet
-    if (!(await send("SetTemp", { targetTemp: round1(manualTarget.value) }))) {
+    if (!(await send("SetTemp", { targetTemp: round1(target) })).success) {
       return;
     }
     await send("Start", { selectedMashSchedule: null });
   } else {
-    await send("Start", { selectedMashSchedule: selectedSchedule.value?.name ?? null });
+    const data: Record<string, unknown> = { selectedMashSchedule: selectedSchedule.value?.name ?? null };
+    if (startStep.value > 0) {
+      data.startStep = startStep.value;
+    }
+    await send("Start", data);
   }
 };
 
-const stop = () =>
-  ask({
-    title: t("control.stop_title"),
-    text: t("control.confirm_stop"),
-    action: t("control.stop_action"),
-    color: "error",
-    run: () => send("Stop", null, t("control.stopped")),
-  });
-
-const pauseResume = () => send(live.paused ? "Resume" : "Pause");
-const extendStep = () => send("ExtendStep", { minutes: 5 }, t("control.extended", { min: 5 }));
-const skipStep = () =>
-  ask({
-    title: t("control.skip_step"),
-    text: t("control.confirm_skip", { name: live.currentStep?.name || t("control.this_step") }),
-    action: t("control.skip_action"),
-    color: "warning",
-    run: () => send("SkipStep"),
-  });
+const resumeRun = () => send("ResumeRun", null, t("resume.resumed"));
+const discardRun = async () => {
+  const ok = await askConfirm({ title: t("resume.discard_title"), text: t("resume.discard_text"), action: t("resume.discard_action"), color: "error" });
+  if (ok) {
+    await send("DiscardRun", null, t("resume.discarded"));
+  }
+};
 
 // ------------------------------------------------------------------ Eingreifen (Entwürfe, erst mit "Übernehmen")
+const targetEditing = ref(false);
 const targetDraft = ref<number | null>(null);
 const outputDraft = ref<number | null>(null);
 
-const effectiveTarget = computed(() => live.manualOverrideTemperature ?? live.targetTemperature ?? null);
-
 const startTargetEdit = () => {
   targetDraft.value = Math.round((effectiveTarget.value || (isF.value ? 149 : 65)) * 2) / 2;
+  targetEditing.value = true;
 };
-const nudgeTarget = (d: number) => {
-  if (targetDraft.value != null) {
-    targetDraft.value = clamp(round1(targetDraft.value + d), 0, maxTemp.value);
-  }
-};
+const nudge = (v: number | null, d: number) => clamp(round1((v ?? effectiveTarget.value ?? (isF.value ? 149 : 65)) + d), 0.5, maxTemp.value);
 const applyTarget = async () => {
-  if (targetDraft.value == null || !(targetDraft.value >= 0 && targetDraft.value <= maxTemp.value)) {
+  const v = targetDraft.value;
+  if (v == null || !(v > 0 && v <= maxTemp.value)) {
     toast(t("control.invalid_target", { max: maxTemp.value }), "error");
     return;
   }
-  if (await send("SetTemp", { targetTemp: round1(targetDraft.value) }, t("control.target_applied"))) {
-    targetDraft.value = null;
+  if ((await send("SetTemp", { targetTemp: round1(v) }, t("control.target_applied"))).success) {
+    targetEditing.value = false;
   }
 };
-const clearTarget = () => send("SetTemp", { targetTemp: null });
 
 const startOutputEdit = () => {
   outputDraft.value = live.manualOverrideOutput ?? Math.round((live.outputPercent ?? 50) / 5) * 5;
@@ -214,18 +235,41 @@ const applyOutput = async () => {
     toast(t("control.invalid_output"), "error");
     return;
   }
-  if (await send("SetOverrideOutput", { output: Math.round(outputDraft.value) }, t("control.output_applied"))) {
+  if ((await send("SetOverrideOutput", { output: Math.round(outputDraft.value) }, t("control.output_applied"))).success) {
     outputDraft.value = null;
   }
 };
-const clearOutput = () => send("SetOverrideOutput", { output: null });
+
+// Aufheben einer Übersteuerung: erst nach Ablauf der Rückgängig-Meldung senden (kein Fehltipp auf das x)
+const pendingClear = ref<"target" | "output" | null>(null);
+const scheduleClear = (what: "target" | "output") => {
+  pendingClear.value = what;
+  toast(what === "target" ? t("control.override_clearing") : t("control.output_clearing"), "info", {
+    timeout: 5000,
+    actionText: t("general.undo"),
+    action: () => {
+      pendingClear.value = null;
+    },
+    onExpire: () => {
+      if (pendingClear.value !== what) {
+        return;
+      }
+      pendingClear.value = null;
+      if (what === "target") {
+        send("SetTemp", { targetTemp: null }, undefined, { force: true });
+      } else {
+        send("SetOverrideOutput", { output: null }, undefined, { force: true });
+      }
+    },
+  });
+};
 
 // Lauf zu Ende: offene Entwürfe verwerfen
 watch(
   () => live.running,
   (r) => {
     if (!r) {
-      targetDraft.value = null;
+      targetEditing.value = false;
       outputDraft.value = null;
     }
   },
@@ -233,29 +277,45 @@ watch(
 
 // ------------------------------------------------------------------ Rührwerk
 const stirInterval = ref<Array<number>>([0, 3]);
-const stirMax = ref<number>(6);
+const stirMax = ref<number | null>(6);
 const stirRunning = computed(() => live.stirStatus === "Running");
 const stirLabel = computed(() => {
   const key = `control.stir_${(live.stirStatus || "").toLowerCase()}`;
   return te(key) ? t(key) : live.stirStatus || "–";
 });
-const startStir = () => send("StartStir", { max: stirMax.value, intervalStart: stirInterval.value[0], intervalStop: stirInterval.value[1] });
+watch(stirMax, (m) => {
+  if (m != null && stirInterval.value[1] > m) {
+    stirInterval.value = [Math.min(stirInterval.value[0], m), m];
+  }
+});
+const startStir = () => {
+  if (stirMax.value == null) {
+    toast(t("general.invalid_input"), "error");
+    return;
+  }
+  send("StartStir", { max: stirMax.value, intervalStart: stirInterval.value[0], intervalStop: stirInterval.value[1] });
+};
 const stopStir = () => send("StopStir");
 
-// ------------------------------------------------------------------ Anzeige
-const formatTemp = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? "–" : v.toFixed(1));
-const formatDuration = (seconds: number) => {
-  const s = Math.max(0, Math.round(seconds));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  const mm = String(m).padStart(2, "0");
-  const ss = String(sec).padStart(2, "0");
-  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
-};
-const formatClock = (epochSeconds: number) => new Date(epochSeconds * 1000 - live.serverOffsetMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+// ------------------------------------------------------------------ Bildschirm anlassen
+const keepAwake = computed({
+  get: () => clientStore.clientSettings.keepAwake,
+  set: (v: boolean) => {
+    clientStore.clientSettings.keepAwake = v;
+    clientStore.saveLocalSettings();
+    setKeepAwake(v);
+  },
+});
+const wakeText = computed(() => t(`wake.state_${wakeState.value}`));
 
+// ------------------------------------------------------------------ Anzeige
 const targetText = computed(() => (effectiveTarget.value && effectiveTarget.value > 0 ? `${formatTemp(effectiveTarget.value)} ${unit.value}` : "–"));
+const gaugeLabel = computed(() =>
+  t("control.gauge_label", {
+    temp: live.temperature == null ? "–" : `${formatTemp(live.temperature)} ${unit.value}`,
+    target: targetText.value,
+  }),
+);
 
 const delta = computed(() => {
   if (live.temperature == null || effectiveTarget.value == null || effectiveTarget.value <= 0) {
@@ -263,57 +323,6 @@ const delta = computed(() => {
   }
   return effectiveTarget.value - live.temperature;
 });
-
-const phaseLabel = computed(() => {
-  if (live.paused) {
-    return t("control.phase_paused");
-  }
-  if (live.sensorFault && live.running) {
-    return t("control.phase_sensor_hold");
-  }
-  if (live.inOverTime) {
-    return t("control.phase_overtime");
-  }
-  if (live.boostStatus === BoostStatus.Boost) {
-    return t("control.phase_boost");
-  }
-  if (live.boostStatus === BoostStatus.Rest) {
-    return t("control.phase_boost_rest");
-  }
-  if (live.boiling) {
-    return t("control.boil_mode");
-  }
-  if (live.currentStep == null) {
-    return live.running ? t("control.phase_manual") : "";
-  }
-  return live.currentStep.hold ? t("control.phase_hold") : t("control.phase_ramp");
-});
-
-const runningScheduleObj = computed(() => appStore.mashSchedules.find((s) => s.name === live.runningSchedule) ?? null);
-
-// Fortschritt der aktuellen Rast (0–100)
-const stepProgress = computed(() => {
-  const cs = live.currentStep;
-  if (cs == null || live.stepRemaining == null) {
-    return 0;
-  }
-  const st = runningScheduleObj.value?.steps.slice().sort((a, b) => a.index - b.index)[cs.index];
-  const total = st ? ((st.stepTime || 0) + (st.time || 0)) * 60 : 0;
-  if (total <= 0) {
-    return 0;
-  }
-  return clamp(100 - (live.stepRemaining / total) * 100, 0, 100);
-});
-
-const notificationRemaining = computed(() => (live.nextNotification == null ? null : live.nextNotification.time - live.serverNow / 1000));
-
-const faultKeys: Record<string, string> = {
-  Overtemperature: "control.fault_overtemp",
-  "No temperature rise at full power (sensor outside kettle or kettle empty?)": "control.fault_no_rise",
-  "Temperature rising without heating (relay stuck?)": "control.fault_stuck",
-  "Control tasks could not be started (out of memory?)": "control.fault_tasks",
-};
-const faultText = computed(() => (live.fault == null ? "" : faultKeys[live.fault] ? t(faultKeys[live.fault]) : live.fault));
 
 const bleLabel = computed(() => {
   const b = live.ble;
@@ -325,44 +334,99 @@ const bleLabel = computed(() => {
   return `${b.connections > 0 ? t("control.ble_connected") : t("control.ble_disconnected")} · ${phase}`;
 });
 
-const statusLabel = computed(() => {
-  if (live.paused) {
-    return t("control.pause");
-  }
-  if (live.sensorFault && !live.running) {
-    return t("control.sensor_short");
-  }
-  const key = `control.status_${(live.status ?? "").toLowerCase()}`;
-  return te(key) ? t(key) : live.status || "–";
-});
+// ------------------------------------------------------------------ Rasten (laufender Plan bzw. Vorschau)
+const runningTimeline = computed(() => buildRunningTimeline(live.executionSteps));
 
-// ------------------------------------------------------------------ Zeitleiste der Rasten
-const timelineSchedule = computed<IMashSchedule | null>(() => {
-  if (live.running) {
-    return runningScheduleObj.value;
-  }
-  return mode.value === "plan" ? selectedSchedule.value : null;
-});
 const timeline = computed(() => {
-  const s = timelineSchedule.value;
-  if (s == null) {
+  if (live.running) {
+    const cur = live.currentStep ? live.currentStep.index : -1;
+    return runningTimeline.value.map((st) => ({
+      key: `r${st.index}`,
+      name: st.name,
+      temperature: st.temperature,
+      ramp: st.rampMinutes,
+      hold: st.holdMinutes,
+      state: st.index < cur ? "done" : st.index === cur ? "current" : "upcoming",
+    }));
+  }
+  if (mode.value !== "plan" || selectedSchedule.value == null) {
     return [];
   }
-  const cur = live.running && live.currentStep ? live.currentStep.index : -1;
-  return [...s.steps]
-    .sort((a, b) => a.index - b.index)
-    .map((st, i) => ({ ...st, state: !live.running ? "upcoming" : i < cur ? "done" : i === cur ? "current" : "upcoming" }));
+  return sortedSteps(selectedSchedule.value).map((st, i) => ({
+    key: `p${i}`,
+    name: st.name,
+    temperature: st.temperature,
+    ramp: st.stepTime || 0,
+    hold: st.time || 0,
+    state: i < startStep.value ? "skipped" : "upcoming",
+  }));
 });
+
+const currentGroup = computed(() => {
+  const cs = live.currentStep;
+  return cs == null ? null : (runningTimeline.value.find((g) => g.index === cs.index) ?? null);
+});
+
+// Fortschritt der aktuellen Rast (0–100) aus den Zeiten des laufenden Plans
+const stepProgress = computed(() => {
+  const g = currentGroup.value;
+  if (g == null || live.stepRemaining == null) {
+    return 0;
+  }
+  const total = g.end - g.start;
+  if (total <= 0) {
+    return 0;
+  }
+  return clamp(100 - (live.stepRemaining / total) * 100, 0, 100);
+});
+
+const notificationRemaining = computed(() => (live.nextNotification == null ? null : live.nextNotification.time - live.serverNow / 1000));
+
+// Beschreibung eines Hinweises im Plan (Vorschau, noch nicht gestartet)
+const describeNotification = (n: { timeFromStart: number; ref?: string; stepIndex?: number }, s: IMashSchedule) => {
+  const st = sortedSteps(s).find((x) => x.index === n.stepIndex) ?? sortedSteps(s)[n.stepIndex ?? 0];
+  const name = st?.name || t("control.this_step");
+  if (n.ref === "stepStart") {
+    return t("control.note_after_step_start", { m: n.timeFromStart, name });
+  }
+  if (n.ref === "stepEnd") {
+    return t("control.note_before_step_end", { m: n.timeFromStart, name });
+  }
+  return t("control.note_after_start", { m: n.timeFromStart });
+};
+
 const upcomingNotifications = computed(() => {
   if (live.running) {
     const now = live.serverNow / 1000;
     return live.notifications
-      .filter((n) => !n.done && n.timePoint >= now - 5)
-      .sort((a, b) => a.timePoint - b.timePoint)
-      .map((n) => ({ name: n.name, when: formatClock(n.timePoint) }));
+      .filter((n) => !n.done && n.timePoint != null && n.timePoint >= now - 5)
+      .sort((a, b) => (a.timePoint ?? 0) - (b.timePoint ?? 0))
+      .map((n) => ({ name: n.name, when: display.formatClock(n.timePoint ?? 0) }));
   }
-  return (timelineSchedule.value?.notifications ?? []).map((n) => ({ name: n.name, when: `+${n.timeFromStart} min` }));
+  const s = mode.value === "plan" ? selectedSchedule.value : null;
+  return (s?.notifications ?? []).map((n) => ({ name: n.name, when: describeNotification(n, s!) }));
 });
+
+const noHardwareBuzzer = computed(() => appStore.systemSettings != null && !appStore.systemSettings.buzzerPin);
+
+// ------------------------------------------------------------------ Hinweisverlauf (erledigt/offen)
+const eventHistory = computed(() =>
+  [...live.events]
+    .sort((a, b) => b.seq - a.seq)
+    .map((e) => ({
+      ...e,
+      open: e.seq > live.notifyAckSeq && !e.acked,
+    })),
+);
+const eventLabel = (e: IBrewEvent) => {
+  if (e.kind === "finished") {
+    return t("notify.finished_title");
+  }
+  if (e.kind === "fault") {
+    return `${t("fault.title")}: ${display.faultCodeText(e.name, e.message)}`;
+  }
+  return e.name || (e.kind === "confirm" ? t("notify.confirm_title") : t("notify.notification"));
+};
 
 // ------------------------------------------------------------------ Diagramm
 const range = ref<"30" | "120" | "all">("120");
@@ -372,7 +436,7 @@ const colors = computed(() => {
   return {
     actual: c.primary,
     target: c.target ?? c.secondary,
-    text: dark ? "rgba(255,255,255,0.6)" : "rgba(0,0,0,0.6)",
+    text: dark ? "rgba(255,255,255,0.6)" : "rgba(0,0,0,0.65)",
     grid: dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.07)",
     now: dark ? "rgba(255,255,255,0.3)" : "rgba(0,0,0,0.3)",
     note: c.info,
@@ -381,31 +445,88 @@ const colors = computed(() => {
 
 const hexA = (hex: string, a: number) => {
   const h = hex.replace("#", "");
-  const n = parseInt(h.length === 3 ? h.replace(/(.)/g, "$1$1") : h.slice(0, 6), 16);
+  const n = Number.parseInt(h.length === 3 ? h.replace(/(.)/g, "$1$1") : h.slice(0, 6), 16);
   return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
 };
 
+/*
+ * Diagramm nicht an den Sekundentakt koppeln: "Jetzt" wird höchstens alle 15 s oder bei neuen
+ * Verlaufsdaten nachgezogen; ist die Seite verborgen oder die Steuerung per keep-alive
+ * deaktiviert, wird gar nicht gerechnet.
+ */
+const pageActive = ref(true);
+const pageVisible = ref(!document.hidden);
+const chartLive = computed(() => pageActive.value && pageVisible.value);
+const chartNow = ref(Date.now());
+const refreshChartNow = () => {
+  if (chartLive.value) {
+    chartNow.value = live.serverNow;
+  }
+};
+const onVisibility = () => {
+  pageVisible.value = !document.hidden;
+};
+let chartTimer: number | null = null;
+onMounted(() => {
+  document.addEventListener("visibilitychange", onVisibility);
+  chartTimer = window.setInterval(refreshChartNow, 15000);
+  refreshChartNow();
+});
+onBeforeUnmount(() => {
+  document.removeEventListener("visibilitychange", onVisibility);
+  if (chartTimer != null) {
+    window.clearInterval(chartTimer);
+  }
+});
+onActivated(() => {
+  pageActive.value = true;
+  refreshChartNow();
+});
+onDeactivated(() => {
+  pageActive.value = false;
+});
+watch(chartLive, (v) => v && refreshChartNow());
+watch(
+  () => live.tempLogVersion,
+  () => refreshChartNow(),
+);
+
 // Vorschau des gewählten Plans beginnt "jetzt" (wird beim Wechsel neu gesetzt)
 const previewStart = ref(Math.floor(Date.now() / 1000));
-watch([selectedSchedule, mode], () => {
+const previewTemp = ref<number | null>(null);
+watch([selectedSchedule, mode, startStep], () => {
   previewStart.value = Math.floor(live.serverNow / 1000);
+  previewTemp.value = live.temperature;
 });
 const showPreview = computed(() => !live.running && mode.value === "plan" && selectedSchedule.value != null);
 
+let lastChartData: any = null;
 const chartData = computed<any>(() => {
-  const real = live.tempLog.map((p) => ({ x: p.time * 1000, y: p.temp }));
-  if (live.temperature != null && connectionOk.value) {
-    real.push({ x: live.serverNow, y: live.temperature });
+  if (!chartLive.value && lastChartData != null) {
+    return lastChartData;
+  }
+  const log = live.tempLog;
+  // eslint-disable-next-line @typescript-eslint/no-unused-expressions
+  live.tempLogVersion;
+  const real: Array<{ x: number; y: number }> = new Array(log.length);
+  for (let i = 0; i < log.length; i++) {
+    real[i] = { x: log[i].time * 1000, y: log[i].temp };
+  }
+  // Engine loggt nur Änderungen: letzten Wert bis "jetzt" fortschreiben
+  if (real.length > 0 && chartNow.value > real[real.length - 1].x) {
+    real.push({ x: chartNow.value, y: real[real.length - 1].y });
   }
 
-  const sched: Array<{ x: number; y: number | null }> = [];
+  const sched: Array<{ x: number; y: number }> = [];
   if (live.running && live.executionSteps.length > 0) {
-    live.executionSteps.forEach((s) => sched.push({ x: s.time * 1000, y: s.temperature }));
+    [...live.executionSteps].sort((a, b) => a.time - b.time).forEach((s) => sched.push({ x: s.time * 1000, y: s.temperature }));
   } else if (showPreview.value && selectedSchedule.value) {
     let tp = previewStart.value;
-    sched.push({ x: tp * 1000, y: live.temperature ?? null });
-    [...selectedSchedule.value.steps]
-      .sort((a, b) => a.index - b.index)
+    if (previewTemp.value != null) {
+      sched.push({ x: tp * 1000, y: previewTemp.value });
+    }
+    sortedSteps(selectedSchedule.value)
+      .slice(startStep.value)
       .forEach((st) => {
         tp += st.stepTime * 60;
         sched.push({ x: tp * 1000, y: st.temperature });
@@ -414,11 +535,11 @@ const chartData = computed<any>(() => {
       });
   } else if (live.running && effectiveTarget.value) {
     // manueller Lauf: Sollwert als Linie
-    const from = live.tempLog.length ? live.tempLog[0].time * 1000 : live.serverNow - 60000;
-    sched.push({ x: from, y: effectiveTarget.value }, { x: live.serverNow + 600000, y: effectiveTarget.value });
+    const from = log.length ? log[0].time * 1000 : chartNow.value - 60000;
+    sched.push({ x: from, y: effectiveTarget.value }, { x: chartNow.value + 600000, y: effectiveTarget.value });
   }
 
-  return {
+  lastChartData = {
     datasets: [
       {
         label: t("control.target"),
@@ -439,15 +560,20 @@ const chartData = computed<any>(() => {
         borderWidth: 2.5,
         fill: false,
         pointRadius: 0,
-        tension: 0.2,
+        tension: 0,
       },
     ],
   };
+  return lastChartData;
 });
 
+let lastChartOptions: any = null;
 const chartOptions = computed<any>(() => {
+  if (!chartLive.value && lastChartOptions != null) {
+    return lastChartOptions;
+  }
   const c = colors.value;
-  const now = live.serverNow;
+  const now = chartNow.value;
   let min: number | undefined;
   let max: number | undefined;
   if (range.value !== "all") {
@@ -462,11 +588,17 @@ const chartOptions = computed<any>(() => {
     }
   }
 
-  const notes = live.running
-    ? live.notifications.map((n) => ({ name: n.name, x: n.timePoint * 1000 }))
-    : showPreview.value && selectedSchedule.value
-      ? selectedSchedule.value.notifications.map((n) => ({ name: n.name, x: (previewStart.value + n.timeFromStart * 60) * 1000 }))
-      : [];
+  const notes: Array<{ name: string; x: number }> = [];
+  if (live.running) {
+    live.notifications.forEach((n) => {
+      if (n.timePoint != null) {
+        notes.push({ name: n.name, x: n.timePoint * 1000 });
+      }
+    });
+  } else if (showPreview.value && selectedSchedule.value) {
+    // Vorschau: nur Hinweise mit Bezug Programmstart lassen sich ohne Lauf sicher einzeichnen
+    selectedSchedule.value.notifications.filter((n) => (n.ref ?? "start") === "start").forEach((n) => notes.push({ name: n.name, x: (previewStart.value + n.timeFromStart * 60) * 1000 }));
+  }
   const annotations: Record<string, any> = {
     now: { type: "line", xMin: now, xMax: now, borderColor: c.now, borderWidth: 1 },
   };
@@ -482,10 +614,14 @@ const chartOptions = computed<any>(() => {
     };
   });
 
-  return {
+  lastChartOptions = {
     responsive: true,
     maintainAspectRatio: false,
     animation: false,
+    // Daten liegen bereits als {x: ms, y} aufsteigend vor: kein Parsing, Decimation möglich
+    parsing: false,
+    normalized: true,
+    spanGaps: true,
     interaction: { mode: "nearest", axis: "x", intersect: false },
     scales: {
       x: {
@@ -507,46 +643,129 @@ const chartOptions = computed<any>(() => {
     },
     plugins: {
       legend: { display: false },
+      decimation: { enabled: true, algorithm: "lttb", samples: 600, threshold: 800 },
       tooltip: { callbacks: { label: (ctx: any) => `${ctx.dataset.label}: ${ctx.parsed.y == null ? "–" : ctx.parsed.y.toFixed(1)} ${unit.value}` } },
       annotation: { annotations },
     },
   };
+  return lastChartOptions;
 });
+
+// ------------------------------------------------------------------ Brauprotokoll
+const exporting = ref(false);
+const csvCell = (v: string) => (/[",\n;]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+const exportLog = async () => {
+  if (exporting.value) {
+    return;
+  }
+  exporting.value = true;
+  try {
+    const temps: Array<{ time: number; temp: number }> = [];
+    const events: Array<{ time: number; type: string; text: string }> = [];
+    let lastDate: number | null = null;
+    // gestückelt wie Data: so lange nachladen, bis logComplete (Schutz: höchstens 500 Stücke)
+    for (let i = 0; i < 500; i++) {
+      const r = await webConn.doPostRequest({ command: "GetBrewLog", data: lastDate == null ? {} : { lastDate } });
+      if (!r.success || r.data == null) {
+        toast(apiErrorText(t, te, r, "control.log_export_failed"), "error");
+        return;
+      }
+      const tl: Array<{ time: number; temp: number }> = Array.isArray(r.data.tempLog) ? r.data.tempLog : [];
+      temps.push(...tl);
+      if (i === 0 || lastDate != null) {
+        // Ereignisse: beim ersten Stück vollständig; spätere Stücke können sie wiederholen
+        (Array.isArray(r.data.events) ? r.data.events : []).forEach((e: any) => {
+          if (!events.some((x) => x.time === e.time && x.type === e.type && x.text === e.text)) {
+            events.push({ time: e.time, type: String(e.type ?? ""), text: String(e.text ?? "") });
+          }
+        });
+      }
+      if (r.data.logComplete !== false || tl.length === 0) {
+        break;
+      }
+      lastDate = tl[tl.length - 1].time;
+    }
+    const rows: Array<{ time: number; line: string }> = [];
+    temps.forEach((p) => rows.push({ time: p.time, line: `${new Date(p.time * 1000).toISOString()},${p.temp.toFixed(1)},` }));
+    events.forEach((e) => rows.push({ time: e.time, line: `${new Date(e.time * 1000).toISOString()},,${csvCell(e.type ? `${e.type}: ${e.text}` : e.text)}` }));
+    rows.sort((a, b) => a.time - b.time);
+    const header = `${t("control.csv_time")},${t("control.csv_temp", { unit: unit.value })},${t("control.csv_event")}`;
+    const blob = new Blob([`﻿${header}\n${rows.map((r) => r.line).join("\n")}\n`], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    a.href = URL.createObjectURL(blob);
+    a.download = `brewlog-${stamp}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    toast(t("control.log_exported", { n: temps.length }));
+  } finally {
+    exporting.value = false;
+  }
+};
+const clearLog = async () => {
+  const ok = await askConfirm({ title: t("control.log_clear_title"), text: t("control.log_clear_text"), action: t("control.log_clear_action"), color: "error" });
+  if (ok && (await send("ClearLog", null, t("control.log_cleared"))).success) {
+    live.resetLog();
+  }
+};
 
 onMounted(() => {
   previewStart.value = Math.floor(live.serverNow / 1000);
+  previewTemp.value = live.temperature;
 });
 </script>
 
 <template>
   <div class="cockpit">
     <!-- ============================================================ Alarme -->
-    <v-alert v-if="live.fault" type="error" variant="flat" class="mb-3" :icon="mdiAlertOctagon" :title="t('control.fault_title')">
-      {{ faultText }}
-      <div class="text-body-2 mt-1">{{ t("control.fault_restart_hint") }}</div>
+    <v-alert v-if="live.faultOpen" type="error" variant="flat" class="mb-3" :icon="mdiAlertOctagon" :title="t('fault.title')">
+      {{ display.faultText.value }}
+      <div class="text-body-2 mt-1">{{ t("fault.restart_hint") }}</div>
+      <v-btn class="mt-3" variant="outlined" size="large" :disabled="!canCommand" @click="brew.ackFault">{{ t("fault.ack_button") }}</v-btn>
+    </v-alert>
+    <v-alert v-if="live.configFault" type="warning" class="mb-3" :icon="mdiShieldAlert" :title="t('control.config_fault_title')">
+      {{ live.configFault }}
+      <div class="mt-2"><router-link to="/systemSettings">{{ t("control.config_fault_link") }}</router-link></div>
     </v-alert>
     <v-alert v-if="live.sensorFault" :type="live.running ? 'error' : 'warning'" class="mb-3" :icon="mdiThermometerAlert" :title="t('control.sensor_fault_title')">
       {{ live.running ? t("control.sensor_fault_running") : t("control.sensor_fault_idle") }}
+    </v-alert>
+    <v-alert v-if="live.running && live.heatWaitPump" type="warning" class="mb-3" :icon="mdiWaterPump" :title="t('control.heat_wait_pump')">
+      {{ t("control.heat_wait_pump_hint") }}
     </v-alert>
 
     <v-row dense>
       <!-- ============================================================ Messwerte -->
       <v-col cols="12" md="5" lg="4">
         <v-card class="h-100 pa-4 d-flex flex-column">
-          <div class="d-flex align-center">
-            <v-chip :color="live.tone === 'idle' ? undefined : live.tone" variant="tonal" size="small">
-              <span class="dot mr-2" :class="{ pulse: live.running && !live.paused }" />{{ statusLabel }}
+          <div class="d-flex align-center flex-wrap ga-1">
+            <v-chip :color="offline ? undefined : live.tone === 'idle' ? undefined : live.tone" variant="tonal" size="small">
+              <span class="dot mr-2" :class="{ pulse: live.running && !live.paused && !offline }" />{{ display.statusLabel.value }}
             </v-chip>
             <v-spacer />
             <v-chip v-if="bleLabel" :prepend-icon="mdiBluetooth" size="small" variant="text" class="text-medium-emphasis">{{ bleLabel }}</v-chip>
+            <v-btn :prepend-icon="mdiMonitorScreenshot" variant="text" size="small" class="touch" to="/kettle">{{ t("kettle.open") }}</v-btn>
           </div>
 
-          <TempGauge :temp="live.temperature" :target="effectiveTarget" :unit="unit" :min="isF ? 50 : 10" :max="isF ? 220 : 105" :stale="!connectionOk" class="my-2">
-            <div class="text-body-2 text-medium-emphasis mt-1 tabular"><span class="target-dot" /> {{ t("control.target") }} {{ targetText }}</div>
-            <div v-if="delta != null && live.running && Math.abs(delta) >= 0.2" class="text-caption text-medium-emphasis tabular">
+          <TempGauge
+            :temp="live.temperature"
+            :target="effectiveTarget"
+            :unit="unit"
+            :min="isF ? 50 : 10"
+            :max="isF ? 220 : 105"
+            :stale="offline"
+            :aria-label="gaugeLabel"
+            class="my-2">
+            <div class="text-body-2 text-medium-emphasis mt-1 tabular" :class="{ 'stale-value': offline }"><span class="target-dot" /> {{ t("control.target") }} {{ targetText }}</div>
+            <div v-if="delta != null && live.running && Math.abs(delta) >= 0.2 && !offline" class="text-caption text-medium-emphasis tabular">
               {{ delta > 0 ? t("control.delta_below", { k: delta.toFixed(1) }) : t("control.delta_above", { k: (-delta).toFixed(1) }) }}
             </div>
-            <div v-if="!connectionOk" class="text-caption text-error">{{ t("control.stale") }}</div>
+            <div v-if="display.heatEta.value && !offline" class="text-caption text-medium-emphasis tabular">
+              {{ t("control.eta", { time: display.formatClock(display.heatEta.value.at) }) }}
+            </div>
+            <div v-if="offline" class="text-caption text-error">{{ t("control.stale") }}</div>
           </TempGauge>
 
           <div class="mt-auto">
@@ -554,17 +773,38 @@ onMounted(() => {
               <v-icon :icon="mdiFlash" size="16" class="mr-1" color="heat" />
               <span class="label">{{ t("control.output") }}</span>
               <v-spacer />
-              <span class="tabular font-weight-bold">{{ live.outputPercent ?? "–" }} %</span>
+              <span class="tabular font-weight-bold" :class="{ 'stale-value': offline }">{{ live.outputPercent ?? "–" }} %</span>
             </div>
-            <v-progress-linear :model-value="live.outputPercent ?? 0" color="heat" height="10" rounded bg-opacity="0.12" />
+            <v-progress-linear :model-value="live.outputPercent ?? 0" :color="offline ? 'grey' : 'heat'" height="10" rounded bg-opacity="0.12" />
+            <div v-if="display.heatEta.value && !offline" class="text-caption text-medium-emphasis mt-1">{{ t("control.eta_hint") }}</div>
             <div v-if="live.manualOverrideTemperature != null || live.manualOverrideOutput != null || live.boiling" class="d-flex flex-wrap ga-2 mt-3">
-              <v-chip v-if="live.manualOverrideTemperature != null" size="small" color="warning" variant="tonal" closable :disabled="!canCommand" @click:close="clearTarget">
-                {{ t("control.overridden") }} {{ formatTemp(live.manualOverrideTemperature) }} {{ unit }}
+              <v-chip
+                v-if="live.manualOverrideTemperature != null"
+                class="touch-chip"
+                color="warning"
+                variant="tonal"
+                :closable="pendingClear !== 'target'"
+                :close-label="t('control.override_clear_label')"
+                :disabled="!canCommand"
+                @click:close="scheduleClear('target')">
+                {{ pendingClear === "target" ? t("control.clearing") : `${t("control.overridden")} ${formatTemp(live.manualOverrideTemperature)} ${unit}` }}
               </v-chip>
-              <v-chip v-if="live.manualOverrideOutput != null" size="small" color="warning" variant="tonal" closable :disabled="!canCommand" @click:close="clearOutput">
-                {{ t("control.fixed_output", { pct: live.manualOverrideOutput }) }}
+              <v-chip
+                v-if="live.manualOverrideOutput != null"
+                class="touch-chip"
+                color="warning"
+                variant="tonal"
+                :closable="pendingClear !== 'output'"
+                :close-label="t('control.output_clear_label')"
+                :disabled="!canCommand"
+                @click:close="scheduleClear('output')">
+                {{ pendingClear === "output" ? t("control.clearing") : t("control.fixed_output", { pct: live.manualOverrideOutput }) }}
               </v-chip>
-              <v-chip v-if="live.boiling" size="small" color="heat" variant="tonal">{{ t("control.boil_mode") }}</v-chip>
+              <v-chip v-if="live.boiling" class="touch-chip" color="heat" variant="tonal">{{ t("control.boil_mode") }}</v-chip>
+            </div>
+            <div class="d-flex align-center mt-3">
+              <v-switch v-model="keepAwake" :label="t('wake.label')" hide-details density="compact" class="flex-grow-0" />
+              <span class="text-caption text-medium-emphasis ml-2">{{ keepAwake ? wakeText : "" }}</span>
             </div>
           </div>
         </v-card>
@@ -583,15 +823,29 @@ onMounted(() => {
               <div class="text-h5 font-weight-bold text-truncate mt-1">
                 {{ live.currentStep ? live.currentStep.name || t("control.this_step") : t("control.hold_target") }}
               </div>
-              <div class="text-body-2 text-medium-emphasis">{{ phaseLabel }}</div>
+              <div class="text-body-2 text-medium-emphasis">{{ display.phaseLabel.value }}</div>
             </div>
-            <div v-if="live.currentStep" class="text-right ml-4">
+            <div v-if="live.currentStep && !live.waitingConfirm" class="text-right ml-4">
               <div class="label">{{ live.inOverTime ? t("control.waiting_for_temp") : t("control.step_remaining") }}</div>
-              <div class="countdown tabular">{{ !live.inOverTime && live.stepRemaining != null ? formatDuration(live.stepRemaining) : "–" }}</div>
+              <div class="countdown tabular" :class="{ 'stale-value': offline }">{{ !live.inOverTime && live.stepRemaining != null ? formatDuration(live.stepRemaining) : "–" }}</div>
             </div>
           </div>
 
-          <v-progress-linear v-if="live.currentStep" :model-value="stepProgress" color="primary" height="6" rounded class="my-3" :indeterminate="live.inOverTime" />
+          <!-- Wartet auf Bestätigung (Malz zugeben, Läutern …) -->
+          <div v-if="live.waitingConfirm" class="confirm-box my-3 pa-4">
+            <div class="d-flex align-center mb-2">
+              <v-icon :icon="mdiHandBackRight" color="warning" class="mr-2" />
+              <span class="text-h6 font-weight-bold">{{ t("control.phase_confirm") }}</span>
+            </div>
+            <div v-if="live.awaitingConfirm" class="text-body-1 mb-1 font-weight-medium">{{ live.awaitingConfirm.name }}</div>
+            <div v-if="live.awaitingConfirm?.message" class="text-body-2 mb-1" style="white-space: pre-line">{{ live.awaitingConfirm.message }}</div>
+            <div v-if="live.awaitingConfirm" class="text-caption text-medium-emphasis mb-3 tabular">{{ t("control.waiting_since", { time: display.formatClock(live.awaitingConfirm.since) }) }}</div>
+            <v-btn color="warning" variant="flat" size="x-large" block :prepend-icon="mdiCheck" :disabled="!canCommand" :loading="busy" @click="brew.confirmStep()">
+              {{ t("control.confirm") }}
+            </v-btn>
+          </div>
+
+          <v-progress-linear v-else-if="live.currentStep" :model-value="stepProgress" color="primary" height="6" rounded class="my-3" :indeterminate="live.inOverTime && !offline" />
 
           <div class="info-grid my-2">
             <div v-if="live.currentStep">
@@ -600,7 +854,7 @@ onMounted(() => {
             </div>
             <div v-if="live.currentStep">
               <div class="label">{{ t("control.program_end") }}</div>
-              <div class="text-h6 tabular"><v-icon :icon="mdiFlagCheckered" size="18" class="mr-1" />{{ formatClock(live.currentStep.programEndTime) }}</div>
+              <div class="text-h6 tabular"><v-icon :icon="mdiFlagCheckered" size="18" class="mr-1" />{{ display.formatClock(live.currentStep.programEndTime) }}</div>
             </div>
             <div v-if="live.nextNotification" class="min-w-0">
               <div class="label">{{ t("control.next_notification") }}</div>
@@ -614,22 +868,24 @@ onMounted(() => {
           </div>
 
           <v-spacer />
-          <div class="d-flex flex-wrap ga-2 mt-3 actions">
-            <v-btn
-              v-if="live.currentStep"
-              :prepend-icon="live.paused ? mdiPlay : mdiPause"
-              :color="live.paused ? 'primary' : undefined"
-              :variant="live.paused ? 'flat' : 'tonal'"
-              :disabled="!canCommand"
-              size="large"
-              @click="pauseResume">
-              {{ live.paused ? t("control.resume") : t("control.pause") }}
-            </v-btn>
-            <v-btn v-if="live.currentStep" :prepend-icon="mdiTimerPlusOutline" variant="tonal" :disabled="!canCommand" size="large" @click="extendStep">+5 min</v-btn>
-            <v-btn v-if="live.currentStep" :prepend-icon="mdiSkipNext" variant="tonal" :disabled="!canCommand" size="large" @click="skipStep">{{ t("control.skip_step") }}</v-btn>
-            <v-spacer class="d-none d-sm-block" />
+          <div class="actions mt-3">
+            <div v-if="live.currentStep" class="actions-main">
+              <v-btn
+                :prepend-icon="live.paused ? mdiPlay : mdiPause"
+                :color="live.paused ? 'primary' : undefined"
+                :variant="live.paused ? 'flat' : 'tonal'"
+                :disabled="!canCommand"
+                size="large"
+                @click="brew.pauseResume">
+                {{ live.paused ? t("control.resume") : t("control.pause") }}
+              </v-btn>
+              <v-btn :prepend-icon="mdiTimerPlusOutline" variant="tonal" :disabled="!canCommand" size="large" :aria-label="t('control.extend_label', { min: 5 })" @click="brew.extendStep(5)">
+                {{ t("control.extend_short", { min: 5 }) }}
+              </v-btn>
+              <v-btn :prepend-icon="mdiSkipNext" variant="tonal" :disabled="!canCommand" size="large" @click="brew.skipStep">{{ t("control.skip_short") }}</v-btn>
+            </div>
             <!-- Stop: bewusst abgesetzt, immer bedienbar (auch offline ein Versuch), mit Rückfrage -->
-            <v-btn :prepend-icon="mdiStop" color="error" variant="tonal" size="large" class="stop-btn" :disabled="busy" @click="stop">{{ t("control.stop") }}</v-btn>
+            <v-btn :prepend-icon="mdiStop" color="error" variant="flat" size="large" class="stop-btn" :disabled="busy" @click="brew.stopProgram">{{ t("control.stop") }}</v-btn>
           </div>
         </v-card>
 
@@ -638,8 +894,8 @@ onMounted(() => {
           <div class="d-flex align-center mb-4 flex-wrap ga-2">
             <div class="text-h6 font-weight-bold mr-auto">{{ live.status === "Finished" ? t("control.finished_title") : t("control.start_title") }}</div>
             <v-btn-toggle v-model="mode" mandatory density="comfortable" variant="outlined" divided rounded="lg" color="primary">
-              <v-btn value="plan">{{ t("control.mode_plan") }}</v-btn>
-              <v-btn value="manual">{{ t("control.mode_manual") }}</v-btn>
+              <v-btn value="plan" class="touch">{{ t("control.mode_plan") }}</v-btn>
+              <v-btn value="manual" class="touch">{{ t("control.mode_manual") }}</v-btn>
             </v-btn-toggle>
           </div>
 
@@ -656,9 +912,20 @@ onMounted(() => {
               :item-props="(s: IMashSchedule) => ({ subtitle: scheduleSubtitle(s) })">
               <template v-slot:selection="{ item }"><span class="text-truncate">{{ item.title }}</span></template>
             </v-select>
-            <div v-if="selectedSchedule" class="text-body-2 text-medium-emphasis mt-2">
-              {{ scheduleSubtitle(selectedSchedule) }} · {{ t("control.plan_end_at", { time: formatClock(Math.floor(live.serverNow / 1000) + scheduleMinutes(selectedSchedule) * 60) }) }}
-            </div>
+            <template v-if="selectedSchedule">
+              <div class="text-body-2 text-medium-emphasis mt-2">
+                {{ scheduleSubtitle(selectedSchedule) }} ·
+                {{ t("control.plan_end_at", { time: display.formatClock(Math.floor(live.serverNow / 1000) + scheduleMinutes(selectedSchedule, startStep) * 60) }) }}
+              </div>
+              <v-select
+                v-if="selectedSchedule.steps.length > 1"
+                v-model="startStep"
+                class="flex-grow-0 mt-4"
+                :items="startStepItems"
+                :label="t('control.start_step')"
+                hide-details />
+              <v-alert v-if="startStep > 0" type="warning" density="compact" class="mt-2">{{ t("control.start_step_hint", { n: startStep }, startStep) }}</v-alert>
+            </template>
             <div v-else-if="appStore.mashSchedules.length === 0" class="text-body-2 text-medium-emphasis mt-2">
               <router-link to="/mashschedules">{{ t("control.create_schedule") }}</router-link>
             </div>
@@ -666,20 +933,52 @@ onMounted(() => {
 
           <template v-else>
             <div class="label mb-2">{{ t("control.hold_target") }}</div>
-            <div class="d-flex align-center ga-2">
-              <v-btn :icon="mdiMinus" variant="tonal" size="large" :aria-label="'-1'" @click="manualTarget = clamp(round1(manualTarget - 1), 0, maxTemp)" />
-              <v-text-field v-model.number="manualTarget" type="number" inputmode="decimal" :suffix="unit" hide-details class="target-input" :min="0" :max="maxTemp" step="0.5" />
-              <v-btn :icon="mdiPlus" variant="tonal" size="large" :aria-label="'+1'" @click="manualTarget = clamp(round1(manualTarget + 1), 0, maxTemp)" />
+            <div class="d-flex align-start ga-2">
+              <v-btn :icon="mdiMinus" variant="tonal" size="large" :aria-label="t('control.target_minus', { k: 1 })" @click="manualTarget = nudge(manualTarget, -1)" />
+              <NumberField
+                v-model="manualTarget"
+                :min="0"
+                min-exclusive
+                :max="maxTemp"
+                :decimals="1"
+                :suffix="unit"
+                :aria-label="t('control.hold_target')"
+                class="target-input" />
+              <v-btn :icon="mdiPlus" variant="tonal" size="large" :aria-label="t('control.target_plus', { k: 1 })" @click="manualTarget = nudge(manualTarget, 1)" />
             </div>
             <div class="text-body-2 text-medium-emphasis mt-2">{{ t("control.manual_hint") }}</div>
           </template>
 
           <v-spacer />
           <div class="mt-5 flex-grow-0">
-            <v-btn color="primary" variant="flat" size="x-large" block class="start-btn" :prepend-icon="mdiPlay" :loading="busy" :disabled="!!startBlockReason || busy" @click="start">
+            <v-btn
+              color="primary"
+              variant="flat"
+              size="x-large"
+              block
+              class="start-btn"
+              :prepend-icon="mdiPlay"
+              :loading="busy"
+              :disabled="startBlockReasons.length > 0 || busy"
+              @click="start">
               {{ t("control.start") }}
             </v-btn>
-            <div v-if="startBlockReason" class="text-body-2 text-center mt-2 text-medium-emphasis">{{ startBlockReason }}</div>
+            <div v-if="startBlockReasons.length" class="mt-3" role="status">
+              <div v-for="r in startBlockReasons" :key="r.key" class="block-reason text-body-2 mb-2">
+                <div class="d-flex align-start">
+                  <v-icon v-if="r.icon" :icon="r.icon" size="18" class="mr-2 mt-0" />
+                  <span>{{ r.text }}</span>
+                </div>
+                <div v-if="r.key === 'fault'" class="mt-2">
+                  <v-btn color="error" variant="tonal" size="large" :disabled="!canCommand" @click="brew.ackFault">{{ t("fault.ack_button") }}</v-btn>
+                </div>
+                <div v-if="r.key === 'resume'" class="mt-2 d-flex flex-wrap ga-2">
+                  <v-btn color="primary" variant="tonal" size="large" :disabled="!canCommand" @click="resumeRun">{{ t("resume.resume") }}</v-btn>
+                  <v-btn color="error" variant="text" size="large" :disabled="!canCommand" @click="discardRun">{{ t("resume.discard") }}</v-btn>
+                </div>
+              </div>
+            </div>
+            <div v-if="live.defaultApPassword" class="text-body-2 mt-2 text-warning-strong">{{ t("control.warn_default_ap") }}</div>
           </div>
         </v-card>
       </v-col>
@@ -687,9 +986,9 @@ onMounted(() => {
       <!-- ============================================================ Rasten -->
       <v-col v-if="timeline.length" cols="12" lg="4" order-lg="2">
         <v-card class="pa-4 h-100">
-          <div class="text-subtitle-1 font-weight-bold mb-3">{{ t("control.steps") }}</div>
+          <div class="text-subtitle-1 font-weight-bold mb-3">{{ live.running ? t("control.steps_running") : t("control.steps") }}</div>
           <div class="timeline">
-            <div v-for="(st, i) in timeline" :key="i" class="tl-item" :class="st.state">
+            <div v-for="(st, i) in timeline" :key="st.key" class="tl-item" :class="st.state">
               <div class="tl-marker">
                 <v-icon v-if="st.state === 'done'" :icon="mdiCheckCircle" size="24" color="success" />
                 <span v-else class="tl-num">{{ i + 1 }}</span>
@@ -700,17 +999,18 @@ onMounted(() => {
                   <span class="tabular font-weight-bold ml-2">{{ formatTemp(st.temperature) }} {{ unit }}</span>
                 </div>
                 <div class="text-caption text-medium-emphasis tabular">
-                  <template v-if="st.stepTime > 0">{{ t("control.ramp_min", { n: st.stepTime }) }} · </template>{{ t("control.hold_min", { n: st.time }) }}
+                  <template v-if="st.state === 'skipped'">{{ t("control.step_skipped") }} · </template>
+                  <template v-if="st.ramp > 0">{{ t("control.ramp_min", { n: st.ramp }) }} · </template>{{ t("control.hold_min", { n: st.hold }) }}
                 </div>
               </div>
             </div>
           </div>
           <template v-if="upcomingNotifications.length">
             <div class="label mt-2 mb-2">{{ t("control.notifications") }}</div>
-            <div v-for="(n, i) in upcomingNotifications.slice(0, 5)" :key="`n${i}`" class="d-flex align-center text-body-2 mb-1">
+            <div v-for="(n, i) in upcomingNotifications.slice(0, 6)" :key="`n${i}`" class="d-flex align-center text-body-2 mb-1">
               <v-icon :icon="mdiBellOutline" size="16" class="mr-2 text-medium-emphasis" />
               <span class="text-truncate mr-auto">{{ n.name }}</span>
-              <span class="tabular text-medium-emphasis ml-2">{{ n.when }}</span>
+              <span class="tabular text-medium-emphasis ml-2 text-right">{{ n.when }}</span>
             </div>
           </template>
         </v-card>
@@ -725,20 +1025,45 @@ onMounted(() => {
               <span><i class="sw" :style="{ background: colors.actual }" />{{ t("control.temperature") }}</span>
               <span><i class="sw dashed" :style="{ borderColor: colors.target }" />{{ t("control.target") }}</span>
             </div>
-            <v-btn-toggle v-model="range" mandatory density="compact" variant="outlined" divided rounded="lg">
-              <v-btn value="30" size="small">30 min</v-btn>
-              <v-btn value="120" size="small">2 h</v-btn>
-              <v-btn value="all" size="small">{{ t("control.range_all") }}</v-btn>
+            <v-btn-toggle v-model="range" mandatory variant="outlined" divided rounded="lg" class="range-toggle" :aria-label="t('control.range_label')">
+              <v-btn value="30">{{ t("control.range_30") }}</v-btn>
+              <v-btn value="120">{{ t("control.range_120") }}</v-btn>
+              <v-btn value="all">{{ t("control.range_all") }}</v-btn>
             </v-btn-toggle>
           </div>
           <div class="chart-box">
             <Line :options="chartOptions" :data="chartData" />
           </div>
+          <div class="d-flex flex-wrap ga-2 mt-3">
+            <v-btn variant="tonal" :prepend-icon="mdiDownload" size="large" :loading="exporting" :disabled="!connectionOk" @click="exportLog">{{ t("control.log_export") }}</v-btn>
+            <v-btn variant="text" :prepend-icon="mdiDeleteSweepOutline" size="large" :disabled="live.running || !canCommand" @click="clearLog">{{ t("control.log_clear") }}</v-btn>
+          </div>
+        </v-card>
+      </v-col>
+
+      <!-- ============================================================ Hinweise (Verlauf, damit Verpasstes nachlesbar ist) -->
+      <v-col cols="12" md="6" order-lg="3">
+        <v-card class="pa-4 h-100">
+          <div class="text-subtitle-1 font-weight-bold mb-1">{{ t("control.events_title") }}</div>
+          <div v-if="noHardwareBuzzer" class="text-caption text-medium-emphasis mb-2">{{ t("control.no_buzzer_hint") }}</div>
+          <div v-if="eventHistory.length === 0" class="text-body-2 text-medium-emphasis">{{ t("control.events_empty") }}</div>
+          <v-list v-else density="compact" class="py-0 event-list">
+            <v-list-item v-for="e in eventHistory" :key="e.seq" class="px-0">
+              <template v-slot:prepend>
+                <v-icon :icon="e.open ? mdiBellAlertOutline : mdiBellCheckOutline" :color="e.open ? 'warning' : 'success'" class="mr-3" />
+              </template>
+              <v-list-item-title class="text-wrap">{{ eventLabel(e) }}</v-list-item-title>
+              <v-list-item-subtitle class="tabular">
+                {{ display.formatClock(e.time) }} · {{ e.open ? t("control.event_open") : t("control.event_done") }}
+                <template v-if="e.message && e.kind === 'notification'"> · {{ e.message }}</template>
+              </v-list-item-subtitle>
+            </v-list-item>
+          </v-list>
         </v-card>
       </v-col>
 
       <!-- ============================================================ Eingreifen -->
-      <v-col cols="12" md="6" order-lg="3">
+      <v-col cols="12" md="6" order-lg="4">
         <v-card class="pa-4 h-100">
           <div class="text-subtitle-1 font-weight-bold">{{ t("control.intervene") }}</div>
           <div class="text-caption text-medium-emphasis mb-3">{{ live.running ? t("control.intervene_hint") : t("control.intervene_idle") }}</div>
@@ -747,21 +1072,32 @@ onMounted(() => {
           <div class="d-flex align-center">
             <div class="mr-auto">
               <div class="label">{{ t("control.target") }}</div>
-              <div class="tabular font-weight-bold">{{ targetText }}</div>
+              <div class="tabular font-weight-bold" :class="{ 'stale-value': offline }">{{ targetText }}</div>
             </div>
-            <v-btn v-if="targetDraft == null" variant="tonal" :disabled="!live.running || !canCommand" @click="startTargetEdit">{{ t("control.change") }}</v-btn>
+            <v-btn v-if="!targetEditing" variant="tonal" size="large" :disabled="!live.running || !canCommand" @click="startTargetEdit">{{ t("control.change") }}</v-btn>
           </div>
           <v-expand-transition>
-            <div v-if="targetDraft != null" class="draft mt-2">
-              <div class="d-flex align-center ga-2">
-                <v-btn :icon="mdiMinus" variant="tonal" @click="nudgeTarget(-0.5)" />
-                <v-text-field v-model.number="targetDraft" type="number" inputmode="decimal" :suffix="unit" hide-details density="compact" class="target-input" step="0.5" />
-                <v-btn :icon="mdiPlus" variant="tonal" @click="nudgeTarget(0.5)" />
+            <div v-if="targetEditing" class="draft mt-2">
+              <div class="d-flex align-start ga-2">
+                <v-btn :icon="mdiMinus" variant="tonal" :aria-label="t('control.target_minus', { k: 0.5 })" @click="targetDraft = nudge(targetDraft, -0.5)" />
+                <NumberField
+                  v-model="targetDraft"
+                  :min="0"
+                  min-exclusive
+                  :max="maxTemp"
+                  :decimals="1"
+                  :suffix="unit"
+                  density="compact"
+                  :aria-label="t('control.target')"
+                  class="target-input" />
+                <v-btn :icon="mdiPlus" variant="tonal" :aria-label="t('control.target_plus', { k: 0.5 })" @click="targetDraft = nudge(targetDraft, 0.5)" />
               </div>
               <div class="text-caption text-medium-emphasis mt-1">{{ t("control.override_hint") }}</div>
               <div class="d-flex justify-end ga-2 mt-2">
-                <v-btn variant="text" :prepend-icon="mdiClose" @click="targetDraft = null">{{ t("general.cancel") }}</v-btn>
-                <v-btn color="primary" variant="flat" :prepend-icon="mdiCheck" :disabled="!canCommand" :loading="busy" @click="applyTarget">{{ t("general.apply") }}</v-btn>
+                <v-btn variant="text" size="large" :prepend-icon="mdiClose" @click="targetEditing = false">{{ t("general.cancel") }}</v-btn>
+                <v-btn color="primary" variant="flat" size="large" :prepend-icon="mdiCheck" :disabled="!canCommand || targetDraft == null" :loading="busy" @click="applyTarget">
+                  {{ t("general.apply") }}
+                </v-btn>
               </div>
             </div>
           </v-expand-transition>
@@ -774,19 +1110,19 @@ onMounted(() => {
               <div class="label">{{ t("control.fixed_output_label") }}</div>
               <div class="tabular font-weight-bold">{{ live.manualOverrideOutput != null ? `${live.manualOverrideOutput} %` : t("control.pid_auto") }}</div>
             </div>
-            <v-btn v-if="outputDraft == null" variant="tonal" :disabled="!live.running || !canCommand" @click="startOutputEdit">{{ t("control.change") }}</v-btn>
+            <v-btn v-if="outputDraft == null" variant="tonal" size="large" :disabled="!live.running || !canCommand" @click="startOutputEdit">{{ t("control.change") }}</v-btn>
           </div>
           <v-expand-transition>
             <div v-if="outputDraft != null" class="draft mt-2">
-              <v-slider v-model="outputDraft" :min="0" :max="100" :step="5" thumb-label hide-details color="heat">
+              <v-slider v-model="outputDraft" :min="0" :max="100" :step="5" thumb-label hide-details color="heat" :aria-label="t('control.fixed_output_label')">
                 <template v-slot:append>
                   <span class="tabular font-weight-bold" style="min-width: 48px; text-align: right">{{ outputDraft }} %</span>
                 </template>
               </v-slider>
               <div class="text-caption text-medium-emphasis mt-1">{{ t("control.override_output_hint") }}</div>
               <div class="d-flex justify-end ga-2 mt-2">
-                <v-btn variant="text" :prepend-icon="mdiClose" @click="outputDraft = null">{{ t("general.cancel") }}</v-btn>
-                <v-btn color="primary" variant="flat" :prepend-icon="mdiCheck" :disabled="!canCommand" :loading="busy" @click="applyOutput">{{ t("general.apply") }}</v-btn>
+                <v-btn variant="text" size="large" :prepend-icon="mdiClose" @click="outputDraft = null">{{ t("general.cancel") }}</v-btn>
+                <v-btn color="primary" variant="flat" size="large" :prepend-icon="mdiCheck" :disabled="!canCommand" :loading="busy" @click="applyOutput">{{ t("general.apply") }}</v-btn>
               </div>
             </div>
           </v-expand-transition>
@@ -794,43 +1130,41 @@ onMounted(() => {
       </v-col>
 
       <!-- ============================================================ Rührwerk -->
-      <v-col cols="12" md="6" order-lg="4">
+      <v-col cols="12" md="6" order-lg="5">
         <v-card class="pa-4 h-100">
           <div class="d-flex align-center mb-1">
             <div class="text-subtitle-1 font-weight-bold mr-auto">{{ t("control.stir_control") }}</div>
             <v-chip size="small" :color="stirRunning ? 'success' : undefined" variant="tonal"><span class="dot mr-2" :class="{ pulse: stirRunning }" />{{ stirLabel }}</v-chip>
           </div>
-          <div class="text-caption text-medium-emphasis mb-4">{{ t("control.stir_hint", { on: stirInterval[1] - stirInterval[0], cycle: stirMax }) }}</div>
-          <v-range-slider v-model="stirInterval" :max="stirMax" :min="0" :step="1" thumb-label hide-details :disabled="stirRunning" class="mb-3">
-            <template v-slot:append>
-              <v-text-field v-model.number="stirMax" type="number" hide-details density="compact" style="width: 100px" suffix="min" :disabled="stirRunning" :min="1" :max="60" />
-            </template>
-          </v-range-slider>
-          <v-btn v-if="!stirRunning" block variant="tonal" color="success" :prepend-icon="mdiPlay" :disabled="!canCommand || live.stirStatus === 'Disabled'" @click="startStir">{{ t("control.stir_start") }}</v-btn>
-          <v-btn v-else block variant="tonal" :prepend-icon="mdiStop" :disabled="!canCommand" @click="stopStir">{{ t("control.stir_stop") }}</v-btn>
+          <div class="text-caption text-medium-emphasis mb-4">{{ t("control.stir_hint", { on: stirInterval[1] - stirInterval[0], cycle: stirMax ?? "–" }) }}</div>
+          <v-range-slider
+            v-model="stirInterval"
+            :max="stirMax ?? 1"
+            :min="0"
+            :step="1"
+            thumb-label
+            hide-details
+            :disabled="stirRunning || stirMax == null"
+            class="mb-3"
+            :aria-label="t('control.interval')" />
+          <NumberField
+            v-model="stirMax"
+            :min="1"
+            :max="60"
+            integer
+            :label="t('control.stir_cycle')"
+            :suffix="t('general.unit_min')"
+            density="compact"
+            :disabled="stirRunning"
+            class="mb-3"
+            style="max-width: 220px" />
+          <v-btn v-if="!stirRunning" block variant="tonal" size="large" color="success" :prepend-icon="mdiPlay" :disabled="!canCommand || live.stirStatus === 'Disabled' || stirMax == null" @click="startStir">
+            {{ t("control.stir_start") }}
+          </v-btn>
+          <v-btn v-else block variant="tonal" size="large" :prepend-icon="mdiStop" :disabled="!canCommand" @click="stopStir">{{ t("control.stir_stop") }}</v-btn>
         </v-card>
       </v-col>
     </v-row>
-
-    <!-- ============================================================ Dialoge -->
-    <v-dialog v-model="confirmOpen" max-width="440">
-      <v-card v-if="confirm" class="pa-2">
-        <v-card-title class="text-h6 text-wrap">{{ confirm.title }}</v-card-title>
-        <v-card-text class="text-body-1">{{ confirm.text }}</v-card-text>
-        <v-card-actions>
-          <v-spacer />
-          <v-btn variant="text" size="large" @click="confirmOpen = false">{{ t("general.cancel") }}</v-btn>
-          <v-btn :color="confirm.color" variant="flat" size="large" @click="confirmRun">{{ confirm.action }}</v-btn>
-        </v-card-actions>
-      </v-card>
-    </v-dialog>
-
-    <v-snackbar v-model="snackbar" :color="snackbarColor" :timeout="snackbarColor === 'error' ? 8000 : 3000">
-      {{ snackbarText }}
-      <template v-slot:actions>
-        <v-btn variant="text" @click="snackbar = false">{{ t("general.close") }}</v-btn>
-      </template>
-    </v-snackbar>
   </div>
 </template>
 
@@ -840,6 +1174,10 @@ onMounted(() => {
   font-weight: 700;
   line-height: 1.05;
   letter-spacing: -0.02em;
+}
+.stale-value {
+  opacity: 0.45;
+  filter: grayscale(1);
 }
 .chart-box {
   height: 280px;
@@ -884,6 +1222,16 @@ onMounted(() => {
   border-radius: 12px;
   padding: 12px;
 }
+.confirm-box {
+  border: 2px solid rgb(var(--v-theme-warning));
+  border-radius: 14px;
+  background: rgba(var(--v-theme-warning), 0.08);
+}
+.block-reason {
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(var(--v-theme-on-surface), 0.05);
+}
 .min-w-0 {
   min-width: 0;
 }
@@ -895,14 +1243,82 @@ onMounted(() => {
 .info-grid > div:last-child:nth-child(3) {
   grid-column: span 2;
 }
+/* Befehlsknöpfe: Pause/+5/Überspringen nebeneinander, Stop abgesetzt; Texte dürfen umbrechen */
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: stretch;
+}
+.actions-main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1 1 auto;
+}
+.actions .v-btn {
+  min-height: 48px;
+}
+.actions :deep(.v-btn__content) {
+  white-space: normal;
+  line-height: 1.15;
+}
+.stop-btn {
+  margin-left: auto;
+  min-width: 140px;
+}
 @media (max-width: 599px) {
-  .actions .v-btn {
-    flex: 1 1 calc(50% - 8px);
+  .actions-main {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
   }
-  .actions .stop-btn {
-    flex-basis: 100%;
-    margin-top: 8px;
+  .actions-main .v-btn {
+    height: auto !important;
+    min-height: 64px;
+    padding: 6px 4px !important;
+    flex-direction: column;
+    min-width: 0 !important;
   }
+  .actions-main :deep(.v-btn__prepend) {
+    margin-inline: 0 !important;
+    margin-bottom: 2px;
+  }
+  .actions-main :deep(.v-btn__content) {
+    font-size: 0.85rem;
+    text-align: center;
+  }
+  .actions-main :deep(.v-btn) {
+    display: flex;
+  }
+  .stop-btn {
+    width: 100%;
+    margin-left: 0;
+    min-height: 56px;
+  }
+}
+.touch {
+  min-height: 44px;
+}
+.touch-chip {
+  min-height: 44px;
+  font-size: 0.875rem;
+}
+.touch-chip :deep(.v-chip__close) {
+  width: 32px;
+  height: 32px;
+  margin-inline-start: 8px;
+}
+.range-toggle .v-btn {
+  min-height: 44px;
+  min-width: 56px;
+}
+.event-list {
+  max-height: 320px;
+  overflow-y: auto;
+}
+.text-warning-strong {
+  color: rgb(var(--v-theme-warning-text, var(--v-theme-warning)));
 }
 .legend {
   display: flex;
@@ -970,9 +1386,13 @@ onMounted(() => {
   box-shadow: 0 0 0 4px rgba(var(--v-theme-primary), 0.2);
 }
 .tl-item.current .tl-body {
-  color: rgb(var(--v-theme-primary));
+  color: rgb(var(--v-theme-primary-text, var(--v-theme-primary)));
 }
-.tl-item.done {
+.tl-item.done,
+.tl-item.skipped {
   opacity: 0.55;
+}
+.tl-item.skipped .tl-body span:first-child {
+  text-decoration: line-through;
 }
 </style>

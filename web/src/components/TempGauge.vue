@@ -13,6 +13,8 @@ const props = defineProps<{
   max: number;
   stale?: boolean;
   heating?: boolean;
+  // Beschriftung für Screenreader (inkl. Sollwert); ohne Angabe nur Ist-Wert
+  ariaLabel?: string;
 }>();
 
 const R = 84;
@@ -43,7 +45,7 @@ const tempText = computed(() => (props.temp == null ? "–" : props.temp.toFixed
 
 <template>
   <div class="gauge" :class="{ stale: stale || temp == null }">
-    <svg viewBox="0 0 200 200" role="img" :aria-label="`${tempText} ${unit}`">
+    <svg viewBox="0 0 200 200" role="img" :aria-label="ariaLabel ?? `${tempText} ${unit}`">
       <defs>
         <linearGradient id="heatGrad" x1="0" y1="1" x2="1" y2="0">
           <stop offset="0%" stop-color="#38BDF8" />

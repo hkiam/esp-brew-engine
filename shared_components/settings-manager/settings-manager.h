@@ -34,6 +34,11 @@ public:
     void Init();
     void FactoryReset();
 
+    bool IsOpen() const { return this->opened; }
+    // Schlüssel vorhanden? Liest ohne (anders als Read) einen Standardwert zu schreiben.
+    bool Exists(const string &name);
+    void Erase(const string &name);
+
     // maby an option for the future, atm it just seems to make it more complex
     // template <typename T>
     // T *Read(const string &name, T *defaultValue);

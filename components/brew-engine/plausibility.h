@@ -10,8 +10,15 @@
  *     Im Kochmodus (Soll >= Siedepunkt - 1 K) wird nur unterhalb von 80 °C geprüft, damit eine
  *     falsch eingestellte Siedetemperatur (z. B. in der Höhe) keinen Fehlalarm auslöst.
  *
+ *     Bei fest vorgegebener Leistung (Override, App-Leistungsmodus) entfällt die Bedingung
+ *     "5 K unter dem Ziel": dort gibt es kein Ziel, das die Leistung begrenzt.
+ *
  *  2. "Anstieg ohne Heizleistung": 0 % Leistung über 3 min, trotzdem >= 2 K Anstieg und Ist > Soll + 2 K.
  *     Ursache: klebendes Relais/SSR (durchlegiert) oder falsch verdrahteter Ausgang.
+ *
+ *  3. "Eingefrorener Messwert": über 10 min exakt derselbe Wert bei >= 80 % Leistung, mindestens
+ *     3 K unter dem Ziel und dem Siedepunkt. Ein echter Kessel steigt oder rauscht dabei; ein
+ *     hängender Bus oder ein festes Scratchpad nicht. Ergänzt (1) im Bereich 3-5 K unter dem Ziel.
  *
  * Hardwarefrei, auf dem Host testbar (test/plausibility_test.cpp).
  */
@@ -35,19 +42,53 @@ public:
     static constexpr double kStuckMinRiseK = 2.0;
     static constexpr double kStuckAboveTargetK = 2.0;
 
+    static constexpr int64_t kFrozenWindowUs = 10LL * 60 * 1000000;
+    static constexpr double kFrozenMinPercent = 80.0;
+    static constexpr double kFrozenEpsilonK = 0.01;
+
     void reset()
     {
         highSinceUs = -1;
         zeroSinceUs = -1;
+        frozenSinceUs = -1;
     }
 
+    // Fehlercode zum letzten gemeldeten Fehler (NO_RISE, RISE_WITHOUT_HEAT, SENSOR_FROZEN)
+    const char *lastCode() const { return code; }
+
     // Liefert einen Fehlertext oder "" (alles plausibel). Temperaturen in °C.
-    std::string check(int64_t nowUs, double tempC, double targetC, int outputPercent, double boilTempC)
+    // fixedPower: Leistung fest vorgegeben (kein Regelziel)
+    std::string check(int64_t nowUs, double tempC, double targetC, int outputPercent, double boilTempC, bool fixedPower = false)
     {
-        if (!std::isfinite(tempC) || !std::isfinite(targetC))
+        if (!std::isfinite(tempC) || (!std::isfinite(targetC) && !fixedPower))
         {
             reset();
             return "";
+        }
+        if (!std::isfinite(targetC))
+            targetC = boilTempC; // feste Leistung ohne Ziel: Siedepunkt als Bezug
+
+        bool boilMode = targetC >= boilTempC - 1.0;
+        double limit = boilMode ? 80.0 : boilTempC - 3.0;
+
+        // 3. Eingefrorener Messwert
+        if (outputPercent >= kFrozenMinPercent && tempC < limit && (fixedPower || tempC < targetC - 3.0))
+        {
+            if (frozenSinceUs < 0 || std::fabs(tempC - frozenValue) > kFrozenEpsilonK)
+            {
+                frozenSinceUs = nowUs;
+                frozenValue = tempC;
+            }
+            else if (nowUs - frozenSinceUs >= kFrozenWindowUs)
+            {
+                reset();
+                code = "SENSOR_FROZEN";
+                return "Temperature reading frozen while heating (sensor or bus fault?)";
+            }
+        }
+        else
+        {
+            frozenSinceUs = -1;
         }
 
         // 1. Volle Leistung ohne Anstieg
@@ -60,13 +101,13 @@ public:
             }
             else if (nowUs - highSinceUs >= kNoRiseWindowUs)
             {
-                bool boilMode = targetC >= boilTempC - 1.0;
-                double limit = boilMode ? 80.0 : boilTempC - 3.0;
                 // nur weit unter dem Ziel: ein schwacher Heizer im Gleichgewicht knapp unter dem
                 // Soll (Wärmeverluste = Heizleistung) ist kein Defekt
-                if (tempC < limit && targetC - tempC >= kNoRiseMinBelowTargetK && tempC - highStartTemp < kNoRiseMinRiseK)
+                bool farBelow = fixedPower || targetC - tempC >= kNoRiseMinBelowTargetK;
+                if (tempC < limit && farBelow && tempC - highStartTemp < kNoRiseMinRiseK)
                 {
                     reset();
+                    code = "NO_RISE";
                     return "No temperature rise at full power (sensor outside kettle or kettle empty?)";
                 }
                 // Fenster weiterschieben
@@ -92,6 +133,7 @@ public:
                 if (tempC - zeroStartTemp >= kStuckMinRiseK && tempC > targetC + kStuckAboveTargetK)
                 {
                     reset();
+                    code = "RISE_WITHOUT_HEAT";
                     return "Temperature rising without heating (relay stuck?)";
                 }
                 zeroSinceUs = nowUs;
@@ -110,6 +152,9 @@ private:
     double highStartTemp = 0;
     int64_t zeroSinceUs = -1;
     double zeroStartTemp = 0;
+    int64_t frozenSinceUs = -1;
+    double frozenValue = 0;
+    const char *code = "";
 };
 
 #endif

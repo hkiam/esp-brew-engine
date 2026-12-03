@@ -1,11 +1,13 @@
 <script lang="ts" setup>
+import NumberField from "@/components/NumberField.vue";
+import { apiErrorText } from "@/helpers/apiErrors";
 import WebConn from "@/helpers/webConn";
 import { IWifiNetwork } from "@/interfaces/IWifiNetwork";
 import { IWifiSettings } from "@/interfaces/IWifiSettings";
 import { mdiConnection, mdiEye, mdiEyeOutline } from "@mdi/js";
-import { computed, inject, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, inject, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-const { t } = useI18n({ useScope: "global" });
+const { t, te } = useI18n({ useScope: "global" });
 
 const webConn = inject<WebConn>("webConn");
 
@@ -13,12 +15,18 @@ const webConn = inject<WebConn>("webConn");
 // Kommt er unverändert zurück, behält sie das bisherige Passwort.
 const PASSWORD_PLACEHOLDER = "********";
 
-const wifiSettings = ref<IWifiSettings>({
-  // add default value, vue has issues with null values atm
+// Grenzen der Sendeleistung (dBm) wie bisher am Schieberegler
+const POWER_MIN = 10;
+const POWER_MAX = 20;
+
+// maxPower: gültige Zahl oder null (leer/ungültig)
+type WifiForm = Omit<IWifiSettings, "maxPower"> & { maxPower: number | null };
+
+const wifiSettings = ref<WifiForm>({
   ssid: "",
   password: "",
   enableAP: true,
-  maxPower: 20,
+  maxPower: null,
 });
 
 const dialogData = ref<IWifiSettings>({
@@ -50,20 +58,20 @@ const form = ref<any>(null);
 const dialogForm = ref<any>(null);
 const saving = ref<boolean>(false);
 const scanning = ref<boolean>(false);
+const loading = ref<boolean>(false);
+const loaded = ref<boolean>(false);
+const loadError = ref<string>("");
+// Fehler bleiben sichtbar, bis der Nutzer sie schließt
+const actionError = ref<string>("");
+const actionErrorTitle = ref<string>("");
 
-// Rückmeldung nach Aktionen (grün = ok, rot = Fehler)
+// Erfolgsmeldung
 const snackbar = ref<boolean>(false);
 const snackbarText = ref<string>("");
-const snackbarColor = ref<string>("success");
 
-const notify = (success: boolean, message?: string | null, failPrefix: string = t("general.save_failed")) => {
-  snackbarColor.value = success ? "success" : "error";
-  if (success) {
-    snackbarText.value = message ? message : t("general.saved");
-  } else {
-    snackbarText.value = message ? `${failPrefix}: ${message}` : failPrefix;
-  }
-  snackbar.value = true;
+const showError = (title: string, text: string) => {
+  actionErrorTitle.value = title;
+  actionError.value = text;
 };
 
 const passwordIsPlaceholder = computed(() => wifiSettings.value.password === PASSWORD_PLACEHOLDER);
@@ -75,21 +83,30 @@ const passwordRules = [(v: string) => v == null || v === "" || v === PASSWORD_PL
 const dialogPasswordRules = [(v: string) => v == null || v === "" || (v.length >= 8 && v.length <= 63) || t("wifiSettings.msg_password_length")];
 
 const getData = async () => {
-  const requestData = {
-    command: "GetWifiSettings",
-    data: null,
-  };
+  loading.value = true;
+  loadError.value = "";
+  try {
+    const apiResult = await webConn?.doPostRequest({ command: "GetWifiSettings", data: null });
 
-  const apiResult = await webConn?.doPostRequest(requestData);
-
-  if (apiResult === undefined || apiResult.success === false) {
-    if (apiResult?.message) {
-      notify(false, apiResult.message, t("general.load_failed"));
+    if (apiResult === undefined || apiResult.success === false || apiResult.data == null) {
+      loadError.value = apiErrorText(t, te, apiResult, "general.load_failed");
+      return;
     }
-    return;
+    const d = apiResult.data;
+    const power = typeof d.maxPower === "number" && Number.isFinite(d.maxPower) ? d.maxPower : null;
+    wifiSettings.value = {
+      ...d,
+      ssid: typeof d.ssid === "string" ? d.ssid : "",
+      password: typeof d.password === "string" ? d.password : "",
+      enableAP: d.enableAP === true,
+      // außerhalb der Grenzen: Feld leer lassen, der Nutzer muss einen gültigen Wert eintragen
+      maxPower: power != null && power >= POWER_MIN && power <= POWER_MAX ? Math.round(power) : null,
+    };
+    hidePwd.value = true;
+    loaded.value = true;
+  } finally {
+    loading.value = false;
   }
-  wifiSettings.value = apiResult.data;
-  hidePwd.value = true;
 };
 
 const scanForNetworks = async () => {
@@ -104,6 +121,7 @@ const scanForNetworks = async () => {
 
   alert.value = t("wifiSettings.msg_wait");
   alertType.value = "info";
+  actionError.value = "";
   scanning.value = true;
 
   try {
@@ -113,7 +131,7 @@ const scanForNetworks = async () => {
     alert.value = ""; // clear alert
 
     if (apiResult === undefined || apiResult.success === false) {
-      notify(false, apiResult?.message, t("wifiSettings.scan_failed"));
+      showError(t("wifiSettings.scan_failed"), apiErrorText(t, te, apiResult, "wifiSettings.scan_failed"));
       return;
     }
     wifiNetworks.value = apiResult.data;
@@ -132,31 +150,31 @@ const showConnectDialog = async (item: IWifiNetwork) => {
 };
 
 const save = async () => {
-  if (wifiSettings.value == null || saving.value) {
+  if (saving.value || !loaded.value) {
     return;
   }
+  actionError.value = "";
 
   const validation = await form.value?.validate();
-  if (validation != null && validation.valid === false) {
-    notify(false, t("general.invalid_input"));
+  const power = wifiSettings.value.maxPower;
+  if ((validation != null && validation.valid === false) || power == null) {
+    showError(t("general.save_failed"), t("general.invalid_input"));
     return;
   }
 
   alert.value = "";
 
-  const requestData = {
-    command: "SaveWifiSettings",
-    data: wifiSettings.value,
-  };
+  const data: IWifiSettings = { ...wifiSettings.value, maxPower: power };
 
   saving.value = true;
   try {
-    const result = await webConn?.doPostRequest(requestData);
-    if (result === undefined) {
-      notify(false);
+    const result = await webConn?.doPostRequest({ command: "SaveWifiSettings", data });
+    if (result === undefined || !result.success) {
+      showError(t("general.save_failed"), apiErrorText(t, te, result, "general.save_failed"));
       return;
     }
-    notify(result.success, result.message);
+    snackbarText.value = t("settingsPage.saved_restart");
+    snackbar.value = true;
   } finally {
     saving.value = false;
   }
@@ -186,14 +204,20 @@ const togglePwd = () => {
 onMounted(() => {
   getData();
 });
-
-onBeforeUnmount(() => {});
 </script>
 
 <template>
   <v-container class="pa-0" fluid>
-    <v-alert :type="alertType" v-if="alert" closable @click:close="alert = ''">{{ alert }}</v-alert>
-    <v-form ref="form" @submit.prevent>
+    <v-alert v-if="loadError" type="error" class="mb-4" :title="t('general.load_failed')">
+      <div>{{ loadError }}</div>
+      <v-btn class="mt-3 touch-target" variant="outlined" :loading="loading" @click="getData">{{ t("settingsPage.reload") }}</v-btn>
+    </v-alert>
+    <v-alert :type="alertType" v-if="alert" class="mb-4" closable @click:close="alert = ''">{{ alert }}</v-alert>
+    <v-alert v-if="actionError" type="error" class="mb-4" closable :title="actionErrorTitle" @click:close="actionError = ''">
+      <div class="pre-line">{{ actionError }}</div>
+    </v-alert>
+    <v-progress-linear v-if="loading && !loaded" indeterminate class="mb-4" />
+    <v-form v-if="loaded" ref="form" @submit.prevent>
 
       <v-row>
         <v-col cols="12" md="6">
@@ -216,14 +240,14 @@ onBeforeUnmount(() => {});
       </v-row>
       <v-row>
         <v-col cols="12" md="6">
-          <v-slider v-model="wifiSettings.maxPower" :label='t("wifiSettings.max_wifi_power")' step="1"
-            thumb-label="always" max=20 min=10 />
+          <NumberField v-model="wifiSettings.maxPower" :min="POWER_MIN" :max="POWER_MAX" integer suffix="dBm" :label='t("wifiSettings.max_wifi_power")'
+            :hint='t("wifiSettings.max_wifi_power_hint", { min: POWER_MIN, max: POWER_MAX })' persistent-hint />
         </v-col>
       </v-row>
 
       <v-row>
         <v-col cols="12" md="3">
-          <v-btn color="primary" variant="flat" class="mt-4 mr-2" :loading="saving" :disabled="saving" @click="save"> {{ t("general.save") }} </v-btn>
+          <v-btn color="primary" variant="flat" class="mt-4 mr-2 touch-target" :loading="saving" :disabled="saving" @click="save"> {{ t("general.save") }} </v-btn>
         </v-col>
       </v-row>
     </v-form>
@@ -235,13 +259,13 @@ onBeforeUnmount(() => {});
             <v-toolbar density="compact">
               <v-toolbar-title>{{ t("wifiSettings.found_networks") }}</v-toolbar-title>
               <v-spacer />
-              <v-btn color="primary" variant="tonal" class="mr-5" :loading="scanning" :disabled="scanning" @click="scanForNetworks()">
+              <v-btn color="primary" variant="tonal" class="mr-2 touch-target" :loading="scanning" :disabled="scanning" @click="scanForNetworks()">
                 {{ t("wifiSettings.scan") }}
               </v-btn>
             </v-toolbar>
           </template>
           <template v-slot:[`item.actions`]="{ item }">
-            <v-btn size="small" variant="text" :icon="mdiConnection" :aria-label='t("wifiSettings.connect")' @click="showConnectDialog(item)" />
+            <v-btn variant="text" :icon="mdiConnection" :aria-label='t("wifiSettings.connect_aria", { ssid: item.ssid })' :title='t("wifiSettings.connect")' @click="showConnectDialog(item)" />
           </template>
         </v-data-table>
       </v-col>
@@ -270,21 +294,32 @@ onBeforeUnmount(() => {});
 
         <v-card-actions>
           <v-spacer />
-          <v-btn variant="text" @click="connectDialog = false">
+          <v-btn variant="text" class="touch-target" @click="connectDialog = false">
             {{ t("general.cancel") }}
           </v-btn>
-          <v-btn color="blue-darken-1" variant="text" :loading="saving" :disabled="saving" @click="closeConnectDialog">
+          <v-btn color="primary" variant="flat" class="touch-target" :loading="saving" :disabled="saving || !loaded" @click="closeConnectDialog">
             {{ t("wifiSettings.connect") }}
           </v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
 
-    <v-snackbar v-model="snackbar" :color="snackbarColor" :timeout="snackbarColor === 'error' ? 8000 : 3000">
+    <v-snackbar v-model="snackbar" color="success" :timeout="5000">
       {{ snackbarText }}
       <template v-slot:actions>
-        <v-btn variant="text" @click="snackbar = false">{{ t("general.close") }}</v-btn>
+        <v-btn variant="text" class="touch-target" @click="snackbar = false">{{ t("general.close") }}</v-btn>
       </template>
     </v-snackbar>
   </v-container>
 </template>
+
+<style scoped>
+.touch-target {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+.pre-line {
+  white-space: pre-line;
+}
+</style>

@@ -1,64 +1,92 @@
 <script lang="ts" setup>
-import WebConn from "@/helpers/webConn";
+import NumberField from "@/components/NumberField.vue";
+import { apiErrorText } from "@/helpers/apiErrors";
+import WebConn, { clearStoredPin, storePin } from "@/helpers/webConn";
 import { useLiveStore } from "@/store/live";
 import { ISystemSettings } from "@/interfaces/ISystemSettings";
-import { computed, inject, onBeforeUnmount, onMounted, ref } from "vue";
+import { mdiEye, mdiEyeOutline } from "@mdi/js";
+import { computed, inject, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-const { t } = useI18n({ useScope: "global" });
+const { t, te } = useI18n({ useScope: "global" });
 const live = useLiveStore();
 
 const webConn = inject<WebConn>("webConn");
 
-const systemSettings = ref<ISystemSettings>({
-  // add default value, vue has issues with null values atm
-  onewirePin: 0,
-  displaySclPin: 0,
-  displaySdaPin: 0,
-  displayAddress: 39,
-  stirPin: 0,
-  stirButtonPin: 13,
-  scheduleButtonPin: 14,
-  nextScheduleButtonPin: 26,
-  buzzerPin: 0,
-  buzzerTime: 2,
+// Platzhalter laut API-Vertrag: PIN unverändert lassen
+const PIN_UNCHANGED = "********";
+const PIN_PATTERN = /^\d{4,8}$/;
+
+// Zahlenfelder des Formulars: gültige Zahl oder null (leer/ungültig)
+type PinKey = "onewirePin" | "displaySclPin" | "displaySdaPin" | "displayAddress" | "stirPin" | "stirButtonPin" | "scheduleButtonPin" | "nextScheduleButtonPin" | "buzzerPin" | "buzzerTime";
+const NUMBER_KEYS: Array<PinKey> = ["onewirePin", "displaySclPin", "displaySdaPin", "displayAddress", "stirPin", "stirButtonPin", "scheduleButtonPin", "nextScheduleButtonPin", "buzzerPin", "buzzerTime"];
+type SystemForm = Omit<ISystemSettings, PinKey> & { [K in PinKey]: number | null };
+
+// vollständige Antwort der Firmware (auch Felder, die diese Oberfläche nicht kennt, werden unverändert zurückgesendet)
+const loadedRaw = ref<Record<string, unknown>>({});
+
+const systemSettings = ref<SystemForm>({
+  onewirePin: null,
+  displaySclPin: null,
+  displaySdaPin: null,
+  displayAddress: null,
+  stirPin: null,
+  stirButtonPin: null,
+  scheduleButtonPin: null,
+  nextScheduleButtonPin: null,
+  buzzerPin: null,
+  buzzerTime: null,
   invertOutputs: false,
   mqttUri: "",
   temperatureScale: 0,
+  appHeatAllowed: false,
+  heatRequiresPump: false,
 });
 
 // liefert die Firmware mit GetSystemSettings: ist eine Recovery-Partition (Loader) vorhanden?
 // null = unbekannt (ältere Firmware), dann Button nicht sperren
 const recoveryAvailable = ref<boolean | null>(null);
+// nur lesen; null = ältere Firmware ohne diese Angabe
+const apiPinSet = ref<boolean | null>(null);
+const outputPolarityConfirmed = ref<boolean | null>(null);
 
 // is same as enum TemperatureScale, but this wel never change, converting enum to options would be wastefull
-const temperatureScales = [
+const temperatureScales = computed(() => [
   { title: t("systemSettings.celsius"), value: 0 },
   { title: t("systemSettings.fahrenheit"), value: 1 },
-];
+]);
 
 const alert = ref<string>("");
 const alertType = ref<"error" | "success" | "warning" | "info">("info");
 
 const form = ref<any>(null);
 const busy = ref<boolean>(false);
+const loading = ref<boolean>(false);
+const loaded = ref<boolean>(false);
+const loadError = ref<string>("");
+// Fehler beim Speichern/bei Aktionen: bleibt sichtbar, bis der Nutzer ihn schließt (z. B. Liste der Pin-Konflikte)
+const actionError = ref<string>("");
+const actionErrorTitle = ref<string>("");
 
-// Rückmeldung nach Aktionen (grün = ok, rot = Fehler)
+// API-PIN: leer = unverändert
+const newPin = ref<string>("");
+const newPinConfirm = ref<string>("");
+const hidePin = ref<boolean>(true);
+
 const snackbar = ref<boolean>(false);
 const snackbarText = ref<string>("");
-const snackbarColor = ref<string>("success");
 
-const notify = (success: boolean, message?: string | null, failPrefix: string = t("general.save_failed")) => {
-  snackbarColor.value = success ? "success" : "error";
-  if (success) {
-    snackbarText.value = message ? message : t("general.saved");
-  } else {
-    snackbarText.value = message ? `${failPrefix}: ${message}` : failPrefix;
-  }
+const notifySuccess = (text: string) => {
+  snackbarText.value = text;
   snackbar.value = true;
 };
 
-// Bestätigungsdialog für Neustart, Recovery und Werkseinstellungen
-type ConfirmAction = "reboot" | "recovery" | "factoryReset";
+const showError = (title: string, text: string) => {
+  actionErrorTitle.value = title;
+  actionError.value = text;
+};
+
+// Bestätigungsdialog für Neustart, Recovery, Werkseinstellungen, App-Heizen und PIN entfernen
+type ConfirmAction = "reboot" | "recovery" | "factoryReset" | "appHeat" | "removePin";
 const confirmAction = ref<ConfirmAction | null>(null);
 const confirmDialog = computed({
   get: () => confirmAction.value != null,
@@ -82,85 +110,134 @@ const confirmTexts = computed(() => {
         yes: t("systemSettings.factory_reset_yes"),
         color: "red",
       };
+    case "appHeat":
+      return {
+        title: t("systemSettings.app_heat_confirm_title"),
+        text: [t("systemSettings.app_heat_warning"), t("systemSettings.app_heat_confirm_text")],
+        yes: t("systemSettings.app_heat_confirm_yes"),
+        color: "error",
+      };
+    case "removePin":
+      return {
+        title: t("systemSettings.pin_remove_confirm_title"),
+        text: [t("systemSettings.pin_remove_confirm_text")],
+        yes: t("systemSettings.pin_remove"),
+        color: "warning",
+      };
     default:
       return { title: "", text: [] as Array<string>, yes: "", color: "" };
   }
 });
 
-const pinRange = (min: number, max: number) => (v: any) => {
-  if (v === "" || v === null || v === undefined) {
-    return t("general.required");
-  }
-  const n = Number(v);
-  return (Number.isInteger(n) && n >= min && n <= max) || t("general.value_range", { min, max });
-};
+const pinChanged = computed(() => newPin.value !== "" || newPinConfirm.value !== "");
+
+const pinRules = [(v: string) => v == null || v === "" || PIN_PATTERN.test(v) || t("systemSettings.pin_format")];
+const pinConfirmRules = [(v: string) => (newPin.value === "" && (v == null || v === "")) || v === newPin.value || t("systemSettings.pin_mismatch")];
+
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 const getData = async () => {
-  const requestData = {
-    command: "GetSystemSettings",
-    data: null,
-  };
+  loading.value = true;
+  loadError.value = "";
+  try {
+    const apiResult = await webConn?.doPostRequest({ command: "GetSystemSettings", data: null });
 
-  const apiResult = await webConn?.doPostRequest(requestData);
-
-  if (apiResult === undefined || apiResult.success === false) {
-    if (apiResult?.message) {
-      notify(false, apiResult.message, t("general.load_failed"));
+    if (apiResult === undefined || apiResult.success === false || apiResult.data == null) {
+      loadError.value = apiErrorText(t, te, apiResult, "general.load_failed");
+      return;
     }
-    return;
-  }
 
-  const { recoveryAvailable: recovery, ...settings } = apiResult.data;
-  recoveryAvailable.value = typeof recovery === "boolean" ? recovery : null;
-  systemSettings.value = settings;
+    const d = apiResult.data as Record<string, any>;
+    loadedRaw.value = { ...d };
+    recoveryAvailable.value = typeof d.recoveryAvailable === "boolean" ? d.recoveryAvailable : null;
+    apiPinSet.value = typeof d.apiPinSet === "boolean" ? d.apiPinSet : null;
+    outputPolarityConfirmed.value = typeof d.outputPolarityConfirmed === "boolean" ? d.outputPolarityConfirmed : null;
+
+    const next: SystemForm = {
+      ...systemSettings.value,
+      invertOutputs: d.invertOutputs === true,
+      mqttUri: typeof d.mqttUri === "string" ? d.mqttUri : "",
+      temperatureScale: d.temperatureScale === 1 ? 1 : 0,
+      // Standard laut Vertrag: aus
+      appHeatAllowed: d.appHeatAllowed === true,
+      heatRequiresPump: d.heatRequiresPump === true,
+    };
+    NUMBER_KEYS.forEach((k) => {
+      next[k] = num(d[k]);
+    });
+    systemSettings.value = next;
+    newPin.value = "";
+    newPinConfirm.value = "";
+    loaded.value = true;
+  } finally {
+    loading.value = false;
+  }
 };
 
 onMounted(() => {
   getData();
 });
 
-onBeforeUnmount(() => {});
-
-const save = async () => {
-  if (systemSettings.value == null || busy.value) {
+/*
+ * Speichern. pinOverride: "" = PIN entfernen; sonst gilt das PIN-Feld (leer = unverändert).
+ */
+const save = async (pinOverride?: string) => {
+  if (busy.value || !loaded.value) {
     return;
   }
+  actionError.value = "";
 
   const validation = await form.value?.validate();
-  if (validation != null && validation.valid === false) {
-    notify(false, t("general.invalid_input"));
+  const s = systemSettings.value;
+  const incomplete = NUMBER_KEYS.some((k) => s[k] == null);
+  if ((validation != null && validation.valid === false) || incomplete) {
+    showError(t("general.save_failed"), t("general.invalid_input"));
     return;
   }
 
-  const s = systemSettings.value;
-  // Firmware erwartet Ganzzahlen für Pins/Adresse (is_number_integer)
-  const data: ISystemSettings = {
-    ...s,
-    onewirePin: Math.round(Number(s.onewirePin)),
-    displaySclPin: Math.round(Number(s.displaySclPin)),
-    displaySdaPin: Math.round(Number(s.displaySdaPin)),
-    displayAddress: Math.round(Number(s.displayAddress)),
-    stirPin: Math.round(Number(s.stirPin)),
-    stirButtonPin: Math.round(Number(s.stirButtonPin)),
-    scheduleButtonPin: Math.round(Number(s.scheduleButtonPin)),
-    nextScheduleButtonPin: Math.round(Number(s.nextScheduleButtonPin)),
-    buzzerPin: Math.round(Number(s.buzzerPin)),
-    buzzerTime: Math.round(Number(s.buzzerTime)),
-  };
+  let apiPin = PIN_UNCHANGED;
+  if (pinOverride !== undefined) {
+    apiPin = pinOverride;
+  } else if (pinChanged.value) {
+    if (!PIN_PATTERN.test(newPin.value) || newPin.value !== newPinConfirm.value) {
+      showError(t("general.save_failed"), t("general.invalid_input"));
+      return;
+    }
+    apiPin = newPin.value;
+  }
 
-  const requestData = {
-    command: "SaveSystemSettings",
-    data,
+  // nur-lesen-Felder nicht zurücksenden, unbekannte Felder unverändert lassen
+  const { recoveryAvailable: _r, apiPinSet: _p, outputPolarityConfirmed: _o, ...rest } = loadedRaw.value;
+  const data: Record<string, unknown> = {
+    ...rest,
+    ...s,
+    apiPin,
   };
+  // acceptDefaultApPassword nur so mitsenden, wie geladen
+  if (typeof loadedRaw.value.acceptDefaultApPassword === "boolean") {
+    data.acceptDefaultApPassword = loadedRaw.value.acceptDefaultApPassword;
+  } else {
+    delete data.acceptDefaultApPassword;
+  }
 
   busy.value = true;
   try {
-    const result = await webConn?.doPostRequest(requestData);
-    if (result === undefined) {
-      notify(false);
+    const result = await webConn?.doPostRequest({ command: "SaveSystemSettings", data });
+    if (result === undefined || !result.success) {
+      showError(t("general.save_failed"), apiErrorText(t, te, result, "general.save_failed"));
       return;
     }
-    notify(result.success, result.message);
+
+    // neue PIN im Browser merken (nur für diese Sitzung), damit die nächsten Befehle sie mitsenden
+    if (apiPin === "") {
+      clearStoredPin();
+    } else if (apiPin !== PIN_UNCHANGED) {
+      storePin(apiPin, false);
+    }
+
+    notifySuccess(t("settingsPage.saved_restart"));
+    // apiPinSet und outputPolarityConfirmed neu lesen
+    await getData();
   } finally {
     busy.value = false;
   }
@@ -171,23 +248,20 @@ const runDeviceCommand = async (command: string) => {
   if (busy.value) {
     return;
   }
+  actionError.value = "";
 
   busy.value = true;
   try {
     const result = await webConn?.doPostRequest({ command });
-    if (result === undefined) {
-      notify(false, null, t("systemSettings.action_failed"));
+    if (result === undefined || !result.success) {
+      showError(t("systemSettings.action_failed"), apiErrorText(t, te, result, "systemSettings.action_failed"));
       return;
     }
 
-    if (result.success) {
-      notify(true, result.message ? result.message : t("systemSettings.restarting"));
-      setTimeout(() => {
-        document.location.href = "/";
-      }, 10000);
-    } else {
-      notify(false, result.message, t("systemSettings.action_failed"));
-    }
+    notifySuccess(t("systemSettings.restarting"));
+    setTimeout(() => {
+      document.location.href = "/";
+    }, 10000);
   } finally {
     busy.value = false;
   }
@@ -207,8 +281,26 @@ const confirmOk = async () => {
     case "factoryReset":
       await runDeviceCommand("FactoryReset");
       break;
+    case "appHeat":
+      // erst nach ausdrücklicher Bestätigung einschalten; wirksam erst nach dem Speichern
+      systemSettings.value.appHeatAllowed = true;
+      break;
+    case "removePin":
+      newPin.value = "";
+      newPinConfirm.value = "";
+      await save("");
+      break;
     default:
       break;
+  }
+};
+
+// Einschalten nur mit Rückfrage, Ausschalten sofort
+const onAppHeatToggle = (value: boolean | null) => {
+  if (value === true) {
+    confirmAction.value = "appHeat";
+  } else {
+    systemSettings.value.appHeatAllowed = false;
   }
 };
 
@@ -222,68 +314,150 @@ const scaleChanged = () => {
   <v-container class="pa-0" fluid>
     <!-- Betriebssicherheit: die Firmware lehnt diese Aktionen während eines Laufs ab -->
     <v-alert v-if="live.running" type="warning" class="mb-4">{{ t("general.locked_while_running") }}</v-alert>
-    <v-alert :type="alertType" v-if="alert" closable @click:close="alert = ''">{{ alert }}</v-alert>
-    <v-form ref="form" @submit.prevent>
+
+    <v-alert v-if="loadError" type="error" class="mb-4" :title="t('general.load_failed')">
+      <div>{{ loadError }}</div>
+      <v-btn class="mt-3 touch-target" variant="outlined" :loading="loading" @click="getData">{{ t("settingsPage.reload") }}</v-btn>
+    </v-alert>
+
+    <!-- Ausgänge gesperrt, bis die Polarität einmal bestätigt (gespeichert) wurde -->
+    <v-alert v-if="loaded && outputPolarityConfirmed === false" type="error" class="mb-4" :title="t('systemSettings.polarity_title')">
+      <p>{{ t("systemSettings.polarity_text") }}</p>
+      <p class="mt-2">{{ t("systemSettings.polarity_howto") }}</p>
+    </v-alert>
+
+    <v-alert :type="alertType" v-if="alert" class="mb-4" closable @click:close="alert = ''">{{ alert }}</v-alert>
+
+    <v-alert v-if="actionError" type="error" class="mb-4" closable :title="actionErrorTitle" @click:close="actionError = ''">
+      <div class="pre-line">{{ actionError }}</div>
+    </v-alert>
+
+    <v-progress-linear v-if="loading && !loaded" indeterminate class="mb-4" />
+
+    <v-form v-if="loaded" ref="form" @submit.prevent>
+
+      <div class="section-title">{{ t("systemSettings.section_safety") }}</div>
+
+      <v-row class="mt-2">
+        <v-col cols="12" md="8">
+          <v-switch :model-value="systemSettings.appHeatAllowed" color="error" :label='t("systemSettings.app_heat_allowed")' hide-details
+            @update:model-value="onAppHeatToggle" />
+          <v-alert :type="systemSettings.appHeatAllowed ? 'warning' : 'info'" variant="tonal" density="compact" class="mt-2">
+            {{ t("systemSettings.app_heat_warning") }}
+          </v-alert>
+        </v-col>
+      </v-row>
 
       <v-row>
-        <v-col cols="12" md="4">
-          <v-text-field type="number" min="0" max="48" step="1" v-model.number="systemSettings.onewirePin" :label='t("systemSettings.onewire_pin")'
-            :rules="[pinRange(0, 48)]" :hint='t("systemSettings.onewire_pin_tooltip")' persistent-hint />
+        <v-col cols="12" md="8">
+          <v-switch v-model="systemSettings.heatRequiresPump" color="primary" :label='t("systemSettings.heat_requires_pump")'
+            :hint='t("systemSettings.heat_requires_pump_hint")' persistent-hint />
+        </v-col>
+      </v-row>
+
+      <v-row>
+        <v-col cols="12" md="8">
+          <v-checkbox v-model="systemSettings.invertOutputs" :label='t("systemSettings.invert")' :hint='t("systemSettings.invert_tooltip")' persistent-hint />
+          <v-alert v-if="outputPolarityConfirmed === false" type="warning" variant="tonal" density="compact" class="mt-2">
+            {{ t("systemSettings.polarity_field_hint") }}
+          </v-alert>
+        </v-col>
+      </v-row>
+
+      <div class="section-title mt-6">{{ t("systemSettings.section_pin") }}</div>
+
+      <v-row class="mt-2">
+        <v-col cols="12" md="8">
+          <v-chip v-if="apiPinSet !== null" :color="apiPinSet ? 'success' : 'default'" variant="tonal" class="mb-3">
+            {{ apiPinSet ? t("systemSettings.pin_is_set") : t("systemSettings.pin_not_set") }}
+          </v-chip>
+          <p class="text-body-2">{{ t("systemSettings.pin_explanation") }}</p>
+          <p class="text-body-2 mt-2">{{ t("systemSettings.pin_stop_hint") }}</p>
         </v-col>
       </v-row>
 
       <v-row>
         <v-col cols="12" md="4">
-          <v-text-field type="number" min="0" max="48" step="1" v-model.number="systemSettings.displaySclPin" :label='t("systemSettings.display_scl_pin")'
-            :rules="[pinRange(0, 48)]" :hint='t("systemSettings.display_scl_pin_tooltip")' persistent-hint />
+          <v-text-field v-model="newPin" :type="hidePin ? 'password' : 'text'" inputmode="numeric" maxlength="8" autocomplete="new-password"
+            :placeholder="apiPinSet ? PIN_UNCHANGED : ''" persistent-placeholder :label='apiPinSet ? t("systemSettings.pin_new_change") : t("systemSettings.pin_new")'
+            :rules="pinRules" :hint='t("systemSettings.pin_hint")' persistent-hint
+            :append-inner-icon="hidePin ? mdiEye : mdiEyeOutline" @click:append-inner="hidePin = !hidePin" />
         </v-col>
         <v-col cols="12" md="4">
-          <v-text-field type="number" min="0" max="48" step="1" v-model.number="systemSettings.displaySdaPin" :label='t("systemSettings.display_sda_pin")'
-            :rules="[pinRange(0, 48)]" :hint='t("systemSettings.display_sda_pin_tooltip")' persistent-hint />
+          <v-text-field v-model="newPinConfirm" :type="hidePin ? 'password' : 'text'" inputmode="numeric" maxlength="8" autocomplete="new-password"
+            :disabled="newPin === ''" :label='t("systemSettings.pin_confirm")' :rules="pinConfirmRules" />
         </v-col>
+      </v-row>
+
+      <v-row v-if="apiPinSet">
         <v-col cols="12" md="4">
-          <v-text-field type="number" min="8" max="119" step="1" v-model.number="systemSettings.displayAddress" :label='t("systemSettings.display_address")'
-            :rules="[pinRange(8, 119)]" :hint='t("systemSettings.display_address_tooltip")' persistent-hint />
+          <v-btn color="warning" variant="outlined" class="touch-target" :disabled="busy || live.running" @click="confirmAction = 'removePin'">
+            {{ t("systemSettings.pin_remove") }}
+          </v-btn>
+        </v-col>
+      </v-row>
+
+      <div class="section-title mt-6">{{ t("systemSettings.section_hardware") }}</div>
+
+      <v-row class="mt-2">
+        <v-col cols="12" md="4">
+          <NumberField v-model="systemSettings.onewirePin" :min="0" :max="48" integer :label='t("systemSettings.onewire_pin")'
+            :hint='t("systemSettings.onewire_pin_tooltip")' persistent-hint />
         </v-col>
       </v-row>
 
       <v-row>
         <v-col cols="12" md="4">
-          <v-text-field type="number" min="0" max="48" step="1" v-model.number="systemSettings.stirPin" :label='t("systemSettings.stir_pin")'
-            :rules="[pinRange(0, 48)]" :hint='t("systemSettings.stir_pin_tooltip")' persistent-hint />
+          <NumberField v-model="systemSettings.displaySclPin" :min="0" :max="48" integer :label='t("systemSettings.display_scl_pin")'
+            :hint='t("systemSettings.display_scl_pin_tooltip")' persistent-hint />
+        </v-col>
+        <v-col cols="12" md="4">
+          <NumberField v-model="systemSettings.displaySdaPin" :min="0" :max="48" integer :label='t("systemSettings.display_sda_pin")'
+            :hint='t("systemSettings.display_sda_pin_tooltip")' persistent-hint />
+        </v-col>
+        <v-col cols="12" md="4">
+          <NumberField v-model="systemSettings.displayAddress" :min="8" :max="119" integer :label='t("systemSettings.display_address")'
+            :hint='t("systemSettings.display_address_tooltip")' persistent-hint />
+        </v-col>
+      </v-row>
+
+      <v-row>
+        <v-col cols="12" md="4">
+          <NumberField v-model="systemSettings.stirPin" :min="0" :max="48" integer :label='t("systemSettings.stir_pin")'
+            :hint='t("systemSettings.stir_pin_tooltip")' persistent-hint />
         </v-col>
         <v-col cols="12" md="4">
           <!-- Taster: Firmware akzeptiert nur 0–33 -->
-          <v-text-field type="number" min="0" max="33" step="1" v-model.number="systemSettings.stirButtonPin" :label='t("systemSettings.stir_button_pin")'
-            :rules="[pinRange(0, 33)]" :hint='t("systemSettings.button_pin_tooltip")' persistent-hint />
+          <NumberField v-model="systemSettings.stirButtonPin" :min="0" :max="33" integer :label='t("systemSettings.stir_button_pin")'
+            :hint='t("systemSettings.button_pin_tooltip")' persistent-hint />
         </v-col>
       </v-row>
 
       <v-row>
         <v-col cols="12" md="4">
-          <v-text-field type="number" min="0" max="33" step="1" v-model.number="systemSettings.scheduleButtonPin" :label='t("systemSettings.schedule_button_pin")'
-            :rules="[pinRange(0, 33)]" :hint='t("systemSettings.button_pin_tooltip")' persistent-hint />
+          <NumberField v-model="systemSettings.scheduleButtonPin" :min="0" :max="33" integer :label='t("systemSettings.schedule_button_pin")'
+            :hint='t("systemSettings.button_pin_tooltip")' persistent-hint />
         </v-col>
         <v-col cols="12" md="4">
-          <v-text-field type="number" min="0" max="33" step="1" v-model.number="systemSettings.nextScheduleButtonPin" :label='t("systemSettings.next_schedule_button_pin")'
-            :rules="[pinRange(0, 33)]" :hint='t("systemSettings.button_pin_tooltip")' persistent-hint />
+          <NumberField v-model="systemSettings.nextScheduleButtonPin" :min="0" :max="33" integer :label='t("systemSettings.next_schedule_button_pin")'
+            :hint='t("systemSettings.button_pin_tooltip")' persistent-hint />
         </v-col>
       </v-row>
 
       <v-row>
         <v-col cols="12" md="4">
-          <v-text-field type="number" min="0" max="48" step="1" v-model.number="systemSettings.buzzerPin" :label='t("systemSettings.buzzer_pin")'
-            :rules="[pinRange(0, 48)]" :hint='t("systemSettings.buzzer_pin_tooltip")' persistent-hint />
+          <NumberField v-model="systemSettings.buzzerPin" :min="0" :max="48" integer :label='t("systemSettings.buzzer_pin")'
+            :hint='t("systemSettings.buzzer_pin_tooltip")' persistent-hint />
         </v-col>
         <v-col cols="12" md="4">
-          <v-text-field type="number" min="0" max="60" step="1" v-model.number="systemSettings.buzzerTime" :label='t("systemSettings.buzzer_time")'
-            :rules="[pinRange(0, 60)]" :hint='t("systemSettings.buzzer_time_tooltip")' persistent-hint />
+          <NumberField v-model="systemSettings.buzzerTime" :min="0" :max="60" integer :label='t("systemSettings.buzzer_time")'
+            :hint='t("systemSettings.buzzer_time_tooltip")' persistent-hint />
         </v-col>
       </v-row>
 
-      <v-row>
-        <v-col cols="12" md="6">
-          <v-checkbox v-model="systemSettings.invertOutputs" :label='t("systemSettings.invert")' :hint='t("systemSettings.invert_tooltip")' persistent-hint />
+      <v-row v-if="systemSettings.buzzerPin === 0">
+        <v-col cols="12" md="8">
+          <v-alert type="info" variant="tonal" density="compact">{{ t("systemSettings.no_buzzer_hint") }}</v-alert>
         </v-col>
       </v-row>
 
@@ -303,55 +477,62 @@ const scaleChanged = () => {
 
       <v-row>
         <v-col cols="12" md="3">
-          <v-btn color="primary" variant="flat" class="mt-4 mr-2" :loading="busy" :disabled="busy || live.running" @click="save">{{ t("general.save") }} </v-btn>
-        </v-col>
-      </v-row>
-
-      <v-row>
-        <v-col cols="12" md="12" />
-      </v-row>
-
-      <v-row>
-        <v-col cols="12" md="3">
-          <v-btn name="reboot" color="warning" variant="outlined" class="mt-4 mr-2" :disabled="busy || live.running" @click="confirmAction = 'reboot'">
-            {{ t("systemSettings.reboot") }} </v-btn>
-        </v-col>
-        <v-col cols="12" md="3">
-          <v-btn name="factoryreset" color="error" variant="outlined" class="mt-4 mr-2" :disabled="busy || live.running" @click="confirmAction = 'factoryReset'">
-            {{ t("systemSettings.factory_reset") }} </v-btn>
-        </v-col>
-      </v-row>
-
-      <v-row>
-        <v-col cols="12" md="12">
-          <p>{{ t("systemSettings.recovery_text") }}</p>
-          <p v-if="recoveryAvailable === false" class="text-error mt-2">{{ t("systemSettings.recovery_not_available") }}</p>
-          <v-btn name="recovery" color="warning" variant="outlined" class="mt-4 mr-2" :disabled="busy || live.running || recoveryAvailable === false" @click="confirmAction = 'recovery'">
-            {{ t("systemSettings.recovery") }} </v-btn>
+          <v-btn color="primary" variant="flat" class="mt-4 mr-2 touch-target" :loading="busy" :disabled="busy || live.running" @click="save()">{{ t("general.save") }} </v-btn>
         </v-col>
       </v-row>
     </v-form>
 
-    <v-dialog v-model="confirmDialog" max-width="500px">
+    <v-row class="mt-6">
+      <v-col cols="12" md="3">
+        <v-btn name="reboot" color="warning" variant="outlined" class="mt-4 mr-2 touch-target" :disabled="busy || live.running" @click="confirmAction = 'reboot'">
+          {{ t("systemSettings.reboot") }} </v-btn>
+      </v-col>
+      <v-col cols="12" md="3">
+        <v-btn name="factoryreset" color="error" variant="outlined" class="mt-4 mr-2 touch-target" :disabled="busy || live.running" @click="confirmAction = 'factoryReset'">
+          {{ t("systemSettings.factory_reset") }} </v-btn>
+      </v-col>
+    </v-row>
+
+    <v-row>
+      <v-col cols="12" md="12">
+        <p>{{ t("systemSettings.recovery_text") }}</p>
+        <p v-if="recoveryAvailable === false" class="text-error mt-2">{{ t("systemSettings.recovery_not_available") }}</p>
+        <v-btn name="recovery" color="warning" variant="outlined" class="mt-4 mr-2 touch-target" :disabled="busy || live.running || recoveryAvailable === false" @click="confirmAction = 'recovery'">
+          {{ t("systemSettings.recovery") }} </v-btn>
+      </v-col>
+    </v-row>
+
+    <v-dialog v-model="confirmDialog" max-width="560px">
       <v-card>
-        <v-card-title class="text-h5">{{ confirmTexts.title }}</v-card-title>
+        <v-card-title class="text-h5 text-wrap">{{ confirmTexts.title }}</v-card-title>
         <v-card-text>
           <p v-for="(paragraph, i) in confirmTexts.text" :key="i" :class="i > 0 ? 'mt-3' : ''">{{ paragraph }}</p>
         </v-card-text>
-        <v-card-actions>
+        <v-card-actions class="flex-wrap">
           <v-spacer />
-          <v-btn variant="outlined" @click="confirmAction = null">{{ t("general.cancel") }}</v-btn>
-          <v-btn variant="outlined" :color="confirmTexts.color" @click="confirmOk">{{ confirmTexts.yes }}</v-btn>
+          <v-btn variant="outlined" class="touch-target" @click="confirmAction = null">{{ t("general.cancel") }}</v-btn>
+          <v-btn variant="outlined" class="touch-target" :color="confirmTexts.color" @click="confirmOk">{{ confirmTexts.yes }}</v-btn>
           <v-spacer />
         </v-card-actions>
       </v-card>
     </v-dialog>
 
-    <v-snackbar v-model="snackbar" :color="snackbarColor" :timeout="snackbarColor === 'error' ? 8000 : 5000">
+    <v-snackbar v-model="snackbar" color="success" :timeout="5000">
       {{ snackbarText }}
       <template v-slot:actions>
-        <v-btn variant="text" @click="snackbar = false">{{ t("general.close") }}</v-btn>
+        <v-btn variant="text" class="touch-target" @click="snackbar = false">{{ t("general.close") }}</v-btn>
       </template>
     </v-snackbar>
   </v-container>
 </template>
+
+<style scoped>
+.touch-target {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+.pre-line {
+  white-space: pre-line;
+}
+</style>

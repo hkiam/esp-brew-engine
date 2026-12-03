@@ -244,6 +244,26 @@ void sensorFault()
         CHECK(l.size() == gf::kLineLen);
 }
 
+void timerHoldsWithoutSensor()
+{
+    std::puts("Rasttimer steht ohne gültigen Messwert");
+    Rig r;
+    r.recipe(kRecipe);
+    r.send("T");
+    CHECK(r.runUntil([&] { return r.ctl.activity().interactionCode == 2; }, 3 * 3600));
+    r.send("T"); // Malz eingemaischt, erste Rast läuft
+    CHECK(r.ctl.activity().timerActive);
+    r.run(120);
+    int before = r.ctl.activity().timeLeftSeconds + 60 * r.ctl.activity().timeLeftMinutes;
+    for (int i = 0; i < 600; i++)
+        r.ctl.tick(1.0f, std::numeric_limits<float>::quiet_NaN());
+    int after = r.ctl.activity().timeLeftSeconds + 60 * r.ctl.activity().timeLeftMinutes;
+    CHECK(before == after);
+    r.run(60);
+    int later = r.ctl.activity().timeLeftSeconds + 60 * r.ctl.activity().timeLeftMinutes;
+    CHECK(later < after); // mit gültigem Wert läuft er weiter
+}
+
 void garbage()
 {
     std::puts("Fehlerhafte Eingaben");
@@ -296,6 +316,7 @@ int main()
     recipeTimeout();
     manualMode();
     sensorFault();
+    timerHoldsWithoutSensor();
     garbage();
     localStop();
     outOfRange();

@@ -5,7 +5,7 @@
  */
 
 // Composables
-import { createApp } from "vue";
+import { createApp, watch } from "vue";
 
 import { createI18n } from "vue-i18n";
 
@@ -18,7 +18,7 @@ import nl from "../locales/nl.json";
 import { registerPlugins } from "@/plugins";
 import App from "./App.vue";
 import { getBrowserLocale } from "./helpers/locale";
-import WebConn from "./helpers/webConn";
+import WebConn, { connectionOk } from "./helpers/webConn";
 import { useAppStore } from "./store/app";
 import { useLiveStore } from "./store/live";
 import "./styles/main.css";
@@ -43,13 +43,28 @@ const rootUrl = `${window.location.origin}/`;
 const webConn = new WebConn(rootUrl);
 app.provide("webConn", webConn);
 
-// Call the store so it can already get system settings
+// Einstellungen und Pläne laden (mit Wiederholung, bis die Steuerung antwortet)
 const appStore = useAppStore();
 appStore.rootUrl = rootUrl;
-appStore.getSystemSettings();
+appStore.loadWithRetry();
 
 // Live-Daten global pollen (Kopfzeile, Hinweise auf allen Seiten)
-useLiveStore().start(webConn);
+const live = useLiveStore();
+live.start(webConn);
+
+// Einheit laufend aus Data.tempUnit übernehmen
+watch(
+  () => live.tempUnit,
+  (u) => appStore.applyTempUnit(u),
+);
+
+// Nach einer Wiederverbindung Einstellungen und Pläne neu laden (Steuerung kann neu gestartet
+// oder auf einem anderen Gerät umgestellt worden sein)
+watch(connectionOk, (ok, before) => {
+  if (ok && before === false) {
+    appStore.loadWithRetry();
+  }
+});
 
 app.use(i18n);
 app.mount("#app");

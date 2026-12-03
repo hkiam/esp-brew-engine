@@ -1,7 +1,8 @@
 // Composables
 import { createRouter, createWebHistory } from "vue-router";
 
-// meta.title: i18n-Schlüssel für die Kopfzeile, meta.wide: Seite nutzt die volle Breite
+// meta.title: i18n-Schlüssel für die Kopfzeile, meta.wide: Seite nutzt die volle Breite,
+// meta.bare: ohne Navigation (Kesselansicht)
 const routes = [
   {
     path: "/",
@@ -9,6 +10,7 @@ const routes = [
     children: [
       { path: "", name: "Home", component: () => import("@/views/Control.vue"), meta: { title: "links.control", wide: true } },
       { path: "control", name: "Control", component: () => import("@/views/Control.vue"), meta: { title: "links.control", wide: true } },
+      { path: "kettle", name: "Kettle", component: () => import("@/views/Kettle.vue"), meta: { title: "kettle.title", bare: true } },
       { path: "more", name: "More", component: () => import("@/views/More.vue"), meta: { title: "links.more" } },
       { path: "import", name: "Import", component: () => import("@/views/Import.vue"), meta: { title: "links.import" } },
       { path: "refractometer", name: "Refractometer", component: () => import("@/views/Refractometer.vue"), meta: { title: "links.refractometer" } },

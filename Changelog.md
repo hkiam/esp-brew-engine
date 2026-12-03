@@ -30,6 +30,17 @@
 - Settings save errors (NVS) are reported to the UI.
 - Requires ESP-IDF >= 5.3 (tested with 5.4.1).
 - Full review with status: docs/REVIEW-2026-12.md.
+- **Important after updating:** open the system settings, check "Invert outputs" and save once. Until the output polarity is confirmed, heater, stirrer and buzzer stay high-impedance and start is refused.
+- **Grainfather app heating is off by default** (`appHeatAllowed`); enable it in the system settings to heat from the app. The app can no longer take over a running web program.
+- Safety (3rd review): pin conflict check (duplicates, flash/UART0/input-only pins), overtemperature at boiling point + 8 K (max. 110 °C) on the hottest sensor, max. boil/run/overtime limits, per-sensor filter and sensor spread check, compensation limited and in °C (°F offsets migrated once), frozen-sensor and fixed-power plausibility checks, task watchdog with panic, fault must be acknowledged before the next start, relay minimum on/off time 5 s, optional pump interlock.
+- Brew day: notifications are queued with sequence number and acknowledgement, buzzer repeats until acknowledged; all pending notifications fire at program end; boil control latches the boil power (hysteresis 3 K); boost ends `boostOffsetK` below target and the boost rest ends when the temperature stops rising.
+- Resume after restart (`ResumeRun`/`DiscardRun`, never heats automatically), start from a given rest, confirmation steps (`waitForConfirm` with strike temperature, `confirmAtEnd`), notifications relative to rest start/end, pump per rest, follow-up schedule, kettle volume.
+- Brew log: temperature ring buffer (0.1 K, fixed memory, chunked transfer), event log, `GetBrewLog`/`ClearLog`, CSV export in the UI.
+- API: error codes in all responses, optional PIN (`X-Brew-Pin`, lockout after 5 failures), idempotent commands (`requestId`, `expectedStep`), new commands `Confirm`, `AckNotification`, `AckFault`, `ResumeRun`, `DiscardRun`, `GetBrewLog`, `ClearLog`; documented in docs/API.md.
+- Schedule button: long press start/stop, short press confirm/acknowledge (SET while the app is connected).
+- 1-Wire: parallel conversion of all sensors (cycle ~1 s), disconnected sensors are retried every 3 s. SaveTempSettings is allowed while running (deselect a failed sensor); SaveHeaterSettings and ClearLog are blocked.
+- Start without a schedule requires a target set by `SetTemp` before the start; a power override set while idle is cleared at the start; the boil-time limit also counts with a fixed power; overtime does not count while paused, held or waiting for a confirmation; the temperature scale cannot be changed while a run can be resumed. Default `maxOvertimeMinutes` is 180 min.
+- Web UI: notification queue, wake lock, kettle view, resume dialog, PIN dialog, two-point calibration, new step/notification fields, import of strike temperature and hop timings, decimal comma, accessibility; ETag caching of the UI.
 
 # Version 1.5.0
 - Added I18n Translation system.

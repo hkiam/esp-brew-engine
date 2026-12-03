@@ -133,6 +133,8 @@ extern "C" void app_main(void)
         brewEngine->GetWifiSettingsJson = fpGetSettingsJson;
         brewEngine->SaveWifiSettingsJson = fpSaveSettingsJson;
         brewEngine->ScanWifiJson = fpScanJson;
+        brewEngine->IsApPasswordPublic = []()
+        { return wifiConnector->ApPasswordIsPublic(); };
 #if CONFIG_GF_BLE_ENABLED
         // Callbacks vor Init() setzen: Init startet die Tasks, die sie lesen (kein Data Race)
         brewEngine->PressSetCallback = []()

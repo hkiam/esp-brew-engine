@@ -10,14 +10,15 @@
 import "vuetify/styles";
 
 // Composables
-import { ThemeDefinition, createVuetify } from "vuetify";
+import { type ThemeDefinition, createVuetify } from "vuetify";
 
-import { de, en, nl } from "vuetify/locale";
 import { getBrowserLocale } from "@/helpers/locale";
+import { de, en, nl } from "vuetify/locale";
 
 // icons via @mdi/js so we only include the used
 import { aliases, mdi } from "vuetify/iconsets/mdi-svg";
 
+// Akzente des dunklen Themes (auf dunklem Grund kontrastreich genug)
 const shared = {
   error: "#EF4444",
   info: "#38BDF8",
@@ -25,6 +26,11 @@ const shared = {
   warning: "#F59E0B",
 };
 
+/*
+ * Helles Theme: alle Farben, die auch als Textfarbe vorkommen (text-warning, text-primary, Chips,
+ * Alerts im Tonal-Stil), haben mindestens 4,5:1 Kontrast gegen Weiß (WCAG AA). Die hellen
+ * Akzenttöne des dunklen Themes (#F59E0B, #22C55E …) erreichen auf Weiß nur 2–3:1.
+ */
 const themeLight: ThemeDefinition = {
   dark: false,
   colors: {
@@ -33,16 +39,21 @@ const themeLight: ThemeDefinition = {
     "surface-variant": "#3B3F46",
     "surface-bright": "#FFFFFF",
     "surface-light": "#ECEEF1",
-    primary: "#D97706",
-    "primary-darken-1": "#B45309",
-    "dialog-header": "#D97706",
-    secondary: "#0D9488",
-    "secondary-darken-1": "#0F766E",
-    heat: "#EA580C",
-    target: "#0D9488",
-    ...shared,
-    info: "#0284C7",
-    success: "#16A34A",
+    primary: "#B45309", // 5,0:1
+    "primary-darken-1": "#92400E",
+    "dialog-header": "#B45309",
+    secondary: "#0F766E", // 5,5:1
+    "secondary-darken-1": "#115E59",
+    heat: "#C2410C", // 5,2:1
+    target: "#0F766E",
+    error: "#B91C1C", // 6,5:1
+    info: "#0369A1", // 5,9:1
+    success: "#15803D", // 5,0:1
+    warning: "#A16207", // 4,9:1
+    // Textvarianten (in Komponenten per rgb(var(--v-theme-*-text)) genutzt)
+    "primary-text": "#B45309",
+    "warning-text": "#A16207",
+    "target-text": "#0F766E",
   },
   variables: {
     "border-color": "#1F2937",
@@ -66,6 +77,9 @@ const themeDark: ThemeDefinition = {
     heat: "#FB923C",
     target: "#2DD4BF",
     ...shared,
+    "primary-text": "#F5A524",
+    "warning-text": "#F59E0B",
+    "target-text": "#2DD4BF",
   },
   variables: {
     "border-color": "#FFFFFF",

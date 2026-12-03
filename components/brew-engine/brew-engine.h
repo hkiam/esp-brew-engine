@@ -31,6 +31,7 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <memory>
 #include <deque>
 #include <cmath>
 #include <algorithm>
@@ -43,6 +44,9 @@
 
 #include "pidController.hpp"
 #include "plausibility.h"
+#include "safety.h"
+#include "boil-control.h"
+#include "brew-log.h"
 
 #include "heater.h"
 
@@ -103,11 +107,16 @@ private:
     bool loopAlive(uint32_t generation) const { return this->run && this->controlRun && this->controlGeneration == generation; }
     void startControlTasks(bool withSchedule);
     void stopUnlocked(bool latchExternal = true); // latchExternal: App darf nicht selbst wieder einschalten
+    // Schutzabschaltung: stoppt, setzt Störung (muss quittiert werden), Rührwerk aus, Alarm
+    void safetyStop(const string &code, const string &message, const char *status = "Fault");
     void allHeatersOff();
     bool temperatureValid();
     void shiftRunningTimes(std::chrono::seconds delta);
     static bool validOutputPin(int pin);
     void initOutputPin(gpio_num_t pin);
+    void setHighImpedance(gpio_num_t pin);
+    std::vector<safety::PinUse> pinUses();
+    void checkPinConfiguration();
 
     static void readLoop(void *arg);
     static void pidLoop(void *arg);
@@ -134,10 +143,11 @@ private:
     void saveMashSchedules();
     void setMashSchedule(const json &jSchedule, bool persist);
     void savePIDSettings();
-    void saveSystemSettingsJson(json config); // Kopie: fehlende Felder werden per operator[] als null gelesen
+    string saveSystemSettingsJson(json config); // Kopie: fehlende Felder werden per operator[] als null gelesen; liefert Fehlertext
     void addDefaultMash();
-    bool start(string *error = nullptr);
-    void loadSchedule();
+    // startStep: ab dieser Rast (0-basiert); firstHoldSeconds >= 0: verbleibende Haltezeit der ersten Rast (Fortsetzen)
+    bool start(string *error = nullptr, string *code = nullptr, int startStep = 0);
+    bool loadSchedule(int startStep, int firstHoldSeconds = -1, bool mashedIn = false);
     void recalculateScheduleAfterOverTime();
     void stop();
     void logRemote(const string &message);
@@ -150,7 +160,7 @@ private:
     void stopStir();
     string bootIntoRecovery();
 
-    string processCommand(const string &payLoad);
+    string processCommand(const string &payLoad, const string &pin = "");
 
     httpd_handle_t startWebserver(void);
     void stopWebserver(httpd_handle_t server);
@@ -172,7 +182,15 @@ private:
     float targetTemperature = 0;                                   // requested temp
     std::optional<float> overrideTargetTemperature = std::nullopt; // manualy overwritten temp
     std::map<uint64_t, float> currentTemperatures;                 // map with last temp for each sensor
-    std::map<time_t, int8_t> tempLog;                              // integer log of averages, only used to show running history on web
+    TempLog tempLog{2400};                                         // Verlauf (0,1 K, ~19 KB fest), bleibt über Läufe erhalten
+    EventLog eventLog{150};                                        // Ereignisse des Suds (CSV-Export)
+    NotifyLog notifyLog{20};                                       // ausgelöste Hinweise/Alarme mit Quittung
+    int64_t lastLogPointUs = 0;
+    float lastLogPointTemp = NAN;
+    void logEvent(const string &type, const string &text);         // Ereignisprotokoll + MQTT
+    uint32_t raiseEvent(const string &kind, const string &name, const string &message, bool buzzer, uint8_t beeps = 1);
+    int64_t lastRepeatBeepUs = 0;
+    void repeatAlarm(int64_t nowUs);
 
     // pid
     uint8_t pidOutput = 0;
@@ -190,7 +208,16 @@ private:
     std::atomic<bool> resetPitTime{false}; // bool to reset pit , we do this when out target changes
     float tempMargin = 0.5;    // we don't want to nitpick about 0.5°C, water heating is not that percise
 
-    uint8_t boostModeUntil = 85;
+    uint8_t boostModeUntil = 85; // 0 = Boost aus (alter Prozentwert, nur noch als Schalter)
+    uint8_t boostOffsetK = 8;    // Boost endet so viele Kelvin unter dem Ziel
+
+    // Sicherheitsgrenzen
+    uint16_t maxBoilMinutes = 150;    // ununterbrochenes Kochen
+    uint8_t maxRunHours = 6;          // Läufe ohne Plan (manuell, App)
+    uint16_t maxOvertimeMinutes = 180; // Aufheiz-Überzeit einer Rast
+    uint16_t kettleVolumeL = 0;       // 0 = unbekannt
+    float expectedRateKPerMin();      // erwartete Aufheizrate bei 100 % in K/min (NaN = unbekannt)
+    int64_t runStartUs = 0;
 
     // Kochen: Schritte mit Ziel >= Siedepunkt werden auf den Siedepunkt begrenzt und gelten ab
     // Siedepunkt - 1 K als erreicht; danach heizt eine feste Kochleistung statt des PID
@@ -203,25 +230,79 @@ private:
 
     // Ablauf
     bool paused = false;            // Plan angehalten (Temperatur wird weiter gehalten)
-    string faultMessage;            // letzte Schutzabschaltung (bis zum nächsten Start)
+    string faultMessage;            // letzte Schutzabschaltung
+    string faultCode;               // OVERTEMP, NO_RISE, ...
+    bool faultAcked = true;         // Start erst nach Quittung (AckFault, Taster)
+    string configFault;             // Konfigurationsfehler, blockiert das Heizen
+    std::vector<string> pinWarnings;
+    bool polarityConfirmed = false; // invertOutputs wurde einmal bewusst gespeichert
+    bool outputsEnabled = false;    // Ausgänge aktiv (sonst hochohmig)
     bool plausibilityChecks = true;
+
+    // Bestätigung (Einmaischen, Läutern ...): Plan steht, Temperatur wird gehalten
+    struct AwaitConfirm
+    {
+        uint32_t seq;
+        string name;
+        string message;
+        string kind; // start, end
+        time_t since;
+    };
+    std::optional<AwaitConfirm> awaitingConfirm;
+    bool mashInConfirmed = false; // Einmaischen der aktuellen Rast bestätigt (für das Fortsetzen)
+    bool confirm(std::optional<uint32_t> seq);
+
+    // Fortsetzen nach Neustart
+    std::unique_ptr<MashSchedule> runningSchedule; // Kopie des laufenden Plans (Bearbeiten während des Laufs ist sicher)
+    json resumeInfo;                               // null = nichts fortzusetzen
+    int64_t lastRunSaveUs = 0;
+    void saveRunState(bool force = false);
+    void clearRunState();
+    void readRunState();
+    bool resumeRun(string *error, string *code);
+    string resetReason;
+
+    // Zugriffsschutz
+    string apiPin;
+    bool acceptDefaultApPassword = false;
+    int pinFailures = 0;
+    int64_t pinLockedUntilUs = 0;
+    std::deque<std::pair<string, string>> requestCache; // requestId -> Antwort
+    std::mutex apiMutex;                                 // PIN-Zähler, requestCache
+
+    // App
+    bool appHeatAllowed = false;
+    bool heatRequiresPump = false;
+    bool heatWaitPump = false;
+    std::atomic<bool> stirOutputOn{false};
+    void applyStepPump(const string &pump);
+
+    // MQTT: Senden außerhalb des stateMutex
+    std::mutex mqttMutex;
+    std::deque<std::pair<string, string>> mqttQueue; // topic, payload
+    void flushMqtt();
     struct ControlState
     {
         bool resetPIDNextStep = false;
         float boostUntil = NAN;
         bool boostDone = false;
         float restMaxTemp = -1000;
+        int64_t restMaxUs = 0;
         int64_t restStartUs = 0;
+        int lastMashStep = -2;
         int64_t overTimeStartUs = 0;
+        float overTimeStartTemp = 0;
         bool overTimeAlarmed = false;
         std::deque<std::pair<int64_t, float>> overTimeSamples;
     };
     void controlTick(ControlState &st, system_clock::time_point now);
     bool skipStep();
+    void fireNotification(Notification *notification);
     string validateSchedule(MashSchedule *schedule);
 
     // Sicherheit
-    float maxSafeTemperatureC = 110;           // darüber: Heizung aus, Programm stoppt
+    safety::SpreadMonitor spreadMonitor;
+    float maxControlTempC = NAN;               // höchster Steuerfühler (°C, kompensiert)
     std::atomic<int64_t> lastValidTemperatureUs{0}; // Zeitpunkt der letzten gültigen Messung
     std::atomic<int64_t> pidHeartbeatUs{0};    // outputLoop schaltet ab, wenn der PID-Task hängt
     bool sensorFault = false;
@@ -244,6 +325,7 @@ private:
     bool extOwnsRun = false;                   // laufende Regelung wurde von der App gestartet
     bool extBlocked = false;                   // nach lokalem Stop: Heizen der App ignorieren bis "Heizung aus"
     std::atomic<bool> extStopRequest{false};  // G30-Kern soll Heizung aus melden
+    bool extHeatRefusedLogged = false;        // abgewiesenen Heizwunsch nur einmal protokollieren
 
     // execution
     std::atomic<bool> run{false};
@@ -307,7 +389,7 @@ private:
     system_clock::time_point stirStartCycle;
 
     // one wire
-    onewire_bus_handle_t obh;
+    onewire_bus_handle_t obh = NULL;
     std::map<uint64_t, TemperatureSensor *> sensors; // map with sensor id and handle
 
 public:
@@ -331,6 +413,7 @@ public:
     std::function<json()> GetWifiSettingsJson;
     std::function<void(json)> SaveWifiSettingsJson;
     std::function<json()> ScanWifiJson;
+    std::function<bool()> IsApPasswordPublic;
 };
 
 #endif /* MAIN_BrewEngine_H_ */

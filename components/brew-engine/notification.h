@@ -18,6 +18,11 @@ public:
     system_clock::time_point timePoint;
     bool buzzer = true;
     bool done = false;
+    // Bezug: start = timeFromStart Minuten nach Programmstart; stepStart = nach Beginn der Haltezeit
+    // von Rast stepIndex; stepEnd = timeFromStart Minuten VOR Ende der Haltezeit von Rast stepIndex
+    string ref = "start";
+    int stepIndex = 0;
+    int sourceIndex = -1; // Laufzeit: Position im Plan (Fortsetzen nach Neustart)
 
     json to_json()
     {
@@ -34,6 +39,8 @@ public:
         jNotification["timePoint"] = seconds;
         jNotification["buzzer"] = this->buzzer;
         jNotification["done"] = this->done;
+        jNotification["ref"] = this->ref;
+        jNotification["stepIndex"] = this->stepIndex;
 
         return jNotification;
     }
@@ -45,6 +52,12 @@ public:
         this->buzzer = jsonutil::optBool(jsonData, "buzzer", true);
         this->done = false; // this can never come from json, always from control loop
         this->message = jsonutil::optString(jsonData, "message", this->message);
+        this->ref = jsonutil::optString(jsonData, "ref", "start");
+        if (this->ref != "stepStart" && this->ref != "stepEnd")
+        {
+            this->ref = "start";
+        }
+        this->stepIndex = jsonutil::optNumber<int>(jsonData, "stepIndex", 0);
     }
 
 protected:

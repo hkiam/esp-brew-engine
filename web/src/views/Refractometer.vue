@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import NumberField from "@/components/NumberField.vue";
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 const { t } = useI18n({ useScope: "global" });
@@ -9,10 +10,14 @@ const ogType = ref("Brix");
 const abvCalcMethods = ["Papazian", "Daniels"];
 const abvCalcMethod = ref("Daniels");
 
-const ogInput = ref<number>(20);
-const fgInput = ref<number>(12);
+// Eingaben: gültige Zahl oder null (leer/ungültig) – dann wird kein Ergebnis angezeigt
+const ogInput = ref<number | null>(20);
+const fgInput = ref<number | null>(12);
+const wortCorrectionFactor = ref<number | null>(1);
 
-const wortCorrectionFactor = ref(1);
+// Stammwürze: Brix 0–40 oder SG 1,000–1,200 (auch als 1000–1200 eingebbar)
+const ogMin = computed(() => (ogType.value === "Brix" ? 0 : 1));
+const ogMax = computed(() => (ogType.value === "Brix" ? 40 : 1200));
 
 const convertPlatoToGravity = (plato: number): number => plato / (258.6 - (plato / 258.2) * 227.1) + 1;
 
@@ -28,143 +33,140 @@ const calcFBFromBrix = (startBrix: number, endBrix: number) => {
   return fg;
 };
 
-const calcABVPapazian = (startSG: number, endSG: number) => {
-  const abv = (startSG - endSG) * 131.25;
-  return abv;
+const calcABVPapazian = (startSG: number, endSG: number) => (startSG - endSG) * 131.25;
+
+const calcABVDaniels = (startSG: number, endSG: number) => ((76.08 * (startSG - endSG)) / (1.775 - startSG)) * (endSG / 0.794);
+
+// SG als 1050 eingegeben -> 1,050
+const normalize = (v: number | null): number | null => {
+  if (v == null) {
+    return null;
+  }
+  return v > 1000 ? v / 1000 : v;
 };
 
-const calcABVDaniels = (startSG: number, endSG: number) => {
-  const abv = ((76.08 * (startSG - endSG)) / (1.775 - startSG)) * (endSG / 0.794);
-  return abv;
-};
+const ogInputCorrected = computed(() => normalize(ogInput.value));
+const fgInputCorrected = computed(() => normalize(fgInput.value));
 
-const ogInputCorrected = computed(() => {
-  if (ogInput.value > 1000) {
-    return ogInput.value / 1000;
+const ogPlato = computed<number | null>(() => {
+  const og = ogInputCorrected.value;
+  const f = wortCorrectionFactor.value;
+  if (og == null || f == null) {
+    return null;
   }
-  return ogInput.value;
+  return ogType.value === "Brix" ? og / f : convertGravityToPlato(og);
 });
 
-const fgInputCorrected = computed(() => {
-  if (fgInput.value > 1000) {
-    return fgInput.value / 1000;
+const ogSg = computed<number | null>(() => {
+  const og = ogInputCorrected.value;
+  const f = wortCorrectionFactor.value;
+  if (og == null || f == null) {
+    return null;
   }
-  return fgInput.value;
+  return ogType.value === "Brix" ? convertPlatoToGravity(og / f) : og;
 });
 
-const ogPlato = computed(() => {
-  if (ogType.value === "Brix") {
-    const plato = ogInputCorrected.value / wortCorrectionFactor.value;
-    return plato;
+const ogBrix = computed<number | null>(() => {
+  const og = ogInputCorrected.value;
+  if (og == null) {
+    return null;
   }
-  const plato = convertGravityToPlato(ogInputCorrected.value);
-  return plato;
+  return ogType.value === "Brix" ? og : convertGravityToBrix(og);
 });
 
-const ogSg = computed(() => {
-  if (ogType.value === "Brix") {
-    const plato = ogInputCorrected.value / wortCorrectionFactor.value;
-    const sg = convertPlatoToGravity(plato);
-    return sg;
+const fgPlato = computed<number | null>(() => {
+  const fg = fgInputCorrected.value;
+  const f = wortCorrectionFactor.value;
+  if (fg == null || f == null) {
+    return null;
   }
-  const sg = ogInputCorrected.value;
-  return sg;
+  return fg / f;
 });
 
-const ogBrix = computed(() => {
-  if (ogType.value === "Brix") {
-    return ogInputCorrected.value;
+const fgSG = computed<number | null>(() => {
+  const brix = ogBrix.value;
+  const fg = fgInput.value;
+  if (brix == null || fg == null) {
+    return null;
   }
-  return convertGravityToBrix(ogInputCorrected.value);
+  return calcFBFromBrix(brix, fg);
 });
 
-const ogPlatoRouned = computed(() => Math.round(ogPlato.value * 10) / 10);
-const ogSgRouned = computed(() => Math.round(ogSg.value * 1000) / 1000);
-
-const fgPlato = computed(() => {
-  const plato = fgInputCorrected.value / wortCorrectionFactor.value;
-  return plato;
-});
-
-const fgSG = computed(() => {
-  const fg = calcFBFromBrix(ogBrix.value, fgInput.value);
-  return fg;
-});
-
-const fgPlatoRounded = computed(() => Math.round(fgPlato.value * 10) / 10);
-
-const fgRounded = computed(() => Math.round(fgSG.value * 1000) / 1000);
-
-const abv = computed(() => {
-  if (abvCalcMethod.value === "Papazian") {
-    const abvc = calcABVPapazian(ogSg.value, fgSG.value);
-    return abvc;
+const abv = computed<number | null>(() => {
+  const og = ogSg.value;
+  const fg = fgSG.value;
+  if (og == null || fg == null) {
+    return null;
   }
-  const abvc = calcABVDaniels(ogSg.value, fgSG.value);
-  return abvc;
+  return abvCalcMethod.value === "Papazian" ? calcABVPapazian(og, fg) : calcABVDaniels(og, fg);
 });
 
-const abvRounded = computed(() => Math.round(abv.value * 100) / 100);
+// Anzeige: "–" statt NaN, wenn eine Eingabe fehlt
+const show = (v: number | null, decimals: number): string => (v == null || !Number.isFinite(v) ? "–" : v.toFixed(decimals));
 
-const abvPrimed = computed(() => abv.value + 0.3);
-
-const abvPrimedRounded = computed(() => Math.round(abvPrimed.value * 100) / 100);
+const ogPlatoText = computed(() => show(ogPlato.value, 1));
+const ogSgText = computed(() => show(ogSg.value, 3));
+const fgPlatoText = computed(() => show(fgPlato.value, 1));
+const fgSgText = computed(() => show(fgSG.value, 3));
+const abvText = computed(() => show(abv.value, 2));
+const abvPrimedText = computed(() => show(abv.value == null ? null : abv.value + 0.3, 2));
 </script>
 
 <template>
   <v-container class="pa-0" fluid>
-    <v-form fast-fail @submit.prevent>
+    <v-form @submit.prevent>
       <v-row>
         <v-col cols="12" md="3">
-          <v-text-field v-model="ogInput" :label='t("refractometer.original_gravity")' />
+          <!-- key: bei Wechsel Brix/SG neu aufbauen, damit die Bereichsprüfung zur Einheit passt -->
+          <NumberField :key="ogType" v-model="ogInput" :min="ogMin" :max="ogMax" :decimals="3" :label='t("refractometer.original_gravity")' />
         </v-col>
         <v-col cols="12" md="3">
-          <v-select v-model="ogType" :items="ogTypes" item-text="caption" item-value="key" :label='t("refractometer.select")' />
+          <v-select v-model="ogType" :items="ogTypes" :label='t("refractometer.select")' />
         </v-col>
         <v-col cols="12" md="3">
-          <v-text-field v-model="ogPlatoRouned" readonly :label='t("refractometer.original_gravity_plato")' />
+          <v-text-field :model-value="ogPlatoText" readonly :label='t("refractometer.original_gravity_plato")' />
         </v-col>
         <v-col cols="12" md="3">
-          <v-text-field v-model="ogSgRouned" :label='t("refractometer.original_gravity_sg")' />
+          <v-text-field :model-value="ogSgText" readonly :label='t("refractometer.original_gravity_sg")' />
         </v-col>
       </v-row>
 
       <v-row>
         <v-col cols="12" md="3">
-          <v-text-field v-model="wortCorrectionFactor" :label='t("refractometer.wortCorrectionFactor")' />
+          <NumberField v-model="wortCorrectionFactor" :min="0.8" :max="1.2" :decimals="3" :label='t("refractometer.wortCorrectionFactor")' />
         </v-col>
       </v-row>
 
       <v-row>
         <v-col cols="12" md="3">
-          <v-text-field v-model="fgInput" :label='t("refractometer.final_gravity_brix")' />
+          <NumberField v-model="fgInput" :min="0" :max="40" :decimals="2" :label='t("refractometer.final_gravity_brix")' />
         </v-col>
 
         <v-col cols="12" md="3" />
 
         <v-col cols="12" md="3">
-          <v-text-field v-model="fgPlatoRounded" readonly :label='t("refractometer.final_gravity_plato")' />
+          <v-text-field :model-value="fgPlatoText" readonly :label='t("refractometer.final_gravity_plato")' />
         </v-col>
 
         <v-col cols="12" md="3">
-          <v-text-field v-model="fgRounded" readonly :label='t("refractometer.final_gravity_sg")' />
+          <v-text-field :model-value="fgSgText" readonly :label='t("refractometer.final_gravity_sg")' />
         </v-col>
       </v-row>
 
       <v-row>
         <v-col cols="12" md="3">
-          <v-text-field v-model="abvRounded" readonly :label='t("refractometer.abv")' />
+          <v-text-field :model-value="abvText" readonly :label='t("refractometer.abv")' />
         </v-col>
 
         <v-col cols="12" md="3">
-          <v-select v-model="abvCalcMethod" :items="abvCalcMethods" item-text="caption" item-value="key" :label='t("refractometer.method")' />
+          <v-select v-model="abvCalcMethod" :items="abvCalcMethods" :label='t("refractometer.method")' />
         </v-col>
 
       </v-row>
 
       <v-row>
         <v-col cols="12" md="3">
-          <v-text-field v-model="abvPrimedRounded" readonly :label='t("refractometer.abv_sugar")' />
+          <v-text-field :model-value="abvPrimedText" readonly :label='t("refractometer.abv_sugar")' />
         </v-col>
       </v-row>
 

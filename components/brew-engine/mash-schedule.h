@@ -16,6 +16,7 @@ public:
     string name;
     bool boil = false;      // if true boil else mash
     bool temporary = false; // will not be saved to flash
+    string nextSchedule;    // optional: Plan, der nach diesem zur Auswahl vorgeschlagen wird (z. B. Kochen nach dem Maischen)
     std::deque<MashStep *> steps;
     std::deque<Notification *> notifications;
 
@@ -39,6 +40,7 @@ public:
         jSchedule["name"] = this->name;
         jSchedule["boil"] = this->boil;
         jSchedule["temporary"] = this->temporary;
+        jSchedule["nextSchedule"] = this->nextSchedule;
 
         json jSteps = json::array({});
 
@@ -67,6 +69,7 @@ public:
         this->name = jsonData.at("name").get<string>();
         this->boil = jsonutil::optBool(jsonData, "boil", false);           // ältere Programme ohne "boil"
         this->temporary = jsonutil::optBool(jsonData, "temporary", false);
+        this->nextSchedule = jsonutil::optString(jsonData, "nextSchedule", "");
 
         auto steps = jsonData.find("steps");
         if (steps != jsonData.end() && steps->is_array())
@@ -116,9 +119,16 @@ public:
 
     void sort_notifications()
     {
-        // sort our notifications by time
-        sort(this->notifications.begin(), this->notifications.end(), [](Notification *n1, Notification *n2)
-             { return (n1->timeFromStart < n2->timeFromStart); });
+        // stabil nach Bezug und Zeit sortieren (die Ausführungszeit wird beim Laden berechnet)
+        stable_sort(this->notifications.begin(), this->notifications.end(), [](Notification *n1, Notification *n2)
+                    {
+                        auto key = [](Notification *n)
+                        { return n->ref == "start" ? -1 : n->stepIndex; };
+                        if (key(n1) != key(n2))
+                            return key(n1) < key(n2);
+                        if (n1->ref != n2->ref)
+                            return n1->ref < n2->ref;
+                        return n1->ref == "stepEnd" ? n1->timeFromStart > n2->timeFromStart : n1->timeFromStart < n2->timeFromStart; });
     }
 
 protected:

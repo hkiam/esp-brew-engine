@@ -572,6 +572,11 @@ void G30Controller::tick(float dt, float tempC)
     checkRamp();
     if (dt <= 0 || timer.status != 1 || timer.paused || timer.remaining <= 0)
         return;
+    // Ohne gültigen Messwert heizt die Hardware nicht (Fühlerausfall): eine Rast darf dann nicht
+    // ablaufen, sonst wäre sie nach dem Wiederkehren des Fühlers zu kurz. Die Brew Engine hält
+    // ihren eigenen Plan genauso an.
+    if (!std::isfinite(tempC) && (heat || autoModeOn))
+        return;
     int oldM = (int)std::ceil(timer.remaining / 60.0f);
     timer.remaining = std::max(0.0f, timer.remaining - dt);
     int newM = (int)std::ceil(timer.remaining / 60.0f);

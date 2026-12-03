@@ -19,6 +19,8 @@ public:
     int mashStepIndex = -1;    // zugehörige Rast (Index in schedule->steps), -1 = Startpunkt
     string name;               // Name der Rast (für Anzeige)
     bool hold = false;         // Haltezeit (sonst Rampe/Aufheizen)
+    bool confirmAfter = false; // nach Erreichen dieses Punkts Temperatur halten und auf Bestätigung warten
+    string confirmKind;        // "start" (Einmaischen) oder "end" (Rastende)
 
     json to_json()
     {
@@ -33,6 +35,7 @@ public:
         jStep["mashStep"] = this->mashStepIndex;
         jStep["name"] = this->name;
         jStep["hold"] = this->hold;
+        jStep["confirm"] = this->confirmAfter;
 
         return jStep;
     };

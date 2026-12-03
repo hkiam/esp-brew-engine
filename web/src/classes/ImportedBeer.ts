@@ -1,4 +1,4 @@
-import type { IImportedBeer } from "@/interfaces/IImportedBeer";
+import type { IImportNote, IImportedBeer } from "@/interfaces/IImportedBeer";
 import type { IMashStep } from "@/interfaces/IMashStep";
 import type { INotification } from "@/interfaces/INotification";
 
@@ -16,4 +16,6 @@ export default class ImportedBeer implements IImportedBeer {
   public boilNotifications: Array<INotification> = [];
 
   public boilNotificationsGrouped: Array<INotification> = [];
+
+  public notes: Array<IImportNote> = [];
 }

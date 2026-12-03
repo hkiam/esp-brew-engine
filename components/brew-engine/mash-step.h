@@ -16,6 +16,10 @@ public:
     int time;
     bool extendStepTimeIfNeeded; // if true, we extend the step time untit we reach our temperatue
     bool allowBoost;             // if true, we allow boost mode for this step
+    bool waitForConfirm = false; // Ziel (bzw. strikeTemp) halten und auf Bestätigung warten (z. B. Malz eingemaischt)
+    float strikeTemp = 0;        // 0 = keine; mit waitForConfirm zuerst auf diese Temperatur heizen
+    bool confirmAtEnd = false;   // nach der Haltezeit Temperatur halten bis zur Bestätigung (z. B. Läutern)
+    string pump = "keep";        // keep, on, off: Pumpe/Rührwerk zu Beginn der Rast
 
     json to_json()
     {
@@ -28,6 +32,10 @@ public:
         jStep["time"] = this->time;
         jStep["extendStepTimeIfNeeded"] = this->extendStepTimeIfNeeded;
         jStep["allowBoost"] = this->allowBoost;
+        jStep["waitForConfirm"] = this->waitForConfirm;
+        jStep["strikeTemp"] = this->strikeTemp;
+        jStep["confirmAtEnd"] = this->confirmAtEnd;
+        jStep["pump"] = this->pump;
 
         return jStep;
     }
@@ -41,6 +49,14 @@ public:
         this->time = jsonData.at("time").get<int>();
         this->extendStepTimeIfNeeded = jsonutil::optBool(jsonData, "extendStepTimeIfNeeded", false);
         this->allowBoost = jsonutil::optBool(jsonData, "allowBoost", false);
+        this->waitForConfirm = jsonutil::optBool(jsonData, "waitForConfirm", false);
+        this->strikeTemp = jsonutil::optNumber<float>(jsonData, "strikeTemp", 0.0f);
+        this->confirmAtEnd = jsonutil::optBool(jsonData, "confirmAtEnd", false);
+        this->pump = jsonutil::optString(jsonData, "pump", "keep");
+        if (this->pump != "on" && this->pump != "off")
+        {
+            this->pump = "keep";
+        }
     }
 
 protected:

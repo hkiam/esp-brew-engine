@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 // "Mehr" (Handy): alle Einstellungen und Werkzeuge als Liste, dazu Version und Vollbild
 import { navGroups } from "@/helpers/navigation";
-import { mdiChevronRight, mdiFullscreen } from "@mdi/js";
+import { mdiChevronRight, mdiFullscreen, mdiMonitorScreenshot } from "@mdi/js";
 import { useI18n } from "vue-i18n";
 
 const { t } = useI18n({ useScope: "global" });
@@ -35,6 +35,8 @@ const fullscreen = () => document.documentElement.requestFullscreen({ navigation
     <div class="section-title">{{ t("links.display") }}</div>
     <v-card>
       <v-list class="py-0">
+        <v-list-item :title="t('kettle.open')" :subtitle="t('kettle.open_sub')" :prepend-icon="mdiMonitorScreenshot" to="/kettle" />
+        <v-divider />
         <v-list-item :title="t('general.fullscreen')" :prepend-icon="mdiFullscreen" @click="fullscreen" />
       </v-list>
     </v-card>
