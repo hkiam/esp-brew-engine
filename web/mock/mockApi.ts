@@ -41,7 +41,7 @@ const now = () => Math.floor((t0 + (Date.now() - t0) * speed) / 1000);
 const bootTime = now() - (resumeMode ? 8 : 0);
 
 const LOG_MAX = 5000;
-const LOG_CHUNK = 400;
+const LOG_CHUNK = 120;
 const EVENTS_IN_DATA = 20;
 const REQUEST_CACHE = 16;
 const REACH_MARGIN = 0.5;

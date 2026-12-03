@@ -77,7 +77,7 @@ export const STALE_AFTER_MS = 6000;
 // höchstens so viele Verlaufspunkte im Speicher
 const MAX_LOG_POINTS = 3000;
 // höchstens so viele Nachlade-Stücke je Poll (Schutz gegen Endlosschleife)
-const MAX_LOG_CHUNKS = 12;
+const MAX_LOG_CHUNKS = 25;
 
 export const useLiveStore = defineStore("live", () => {
   let webConn: WebConn | null = null;

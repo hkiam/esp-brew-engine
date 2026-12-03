@@ -195,6 +195,15 @@ public:
         return nullptr;
     }
 
+    // neuester offener Eintrag mit time >= notBefore (nullptr = keiner)
+    const Entry *newestOpen(bool withBuzzer, uint32_t notBefore) const
+    {
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it)
+            if (!it->acked && it->seq > ackSeq && (!withBuzzer || it->buzzer) && it->time >= notBefore)
+                return &*it;
+        return nullptr;
+    }
+
     uint32_t seq() const { return lastSeq; }
     uint32_t acked() const { return ackSeq; }
     const std::deque<Entry> &all() const { return entries; }

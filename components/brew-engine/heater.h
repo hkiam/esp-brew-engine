@@ -20,6 +20,7 @@ public:
     uint8_t burnTime = 0;  // runtime burn Time flag, doesn't go to json, in %
     bool burn = false;     // runtime burn flag true means burn now
     bool offInWindow = false; // runtime: in diesem Schaltfenster bereits abgeschaltet (max. ein Ein-Puls je Fenster)
+    int64_t lastSwitchUs = -1; // runtime: letzter regelungsbedingter Schaltzeitpunkt (Mindestschaltzeit)
     bool enabled = false;  // runtime flag to make it easyer to filter in loops, is set based on mode and mash/boil
 
     json to_json()
@@ -48,6 +49,7 @@ public:
 
         this->burnTime = 0;
         this->burn = false;
+        this->lastSwitchUs = -1;
         this->enabled = false;
     };
 

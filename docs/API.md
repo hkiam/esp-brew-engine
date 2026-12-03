@@ -34,6 +34,7 @@ Response:
 | `CONFIG_FAULT` | Start refused: configuration fault (`configFault` in `Data`) |
 | `NO_SENSOR` | Start refused: no valid temperature reading |
 | `NO_TARGET` | Manual start without target temperature |
+| `PUMP_CONFLICT` | Start of a schedule with a rest that switches the pump off while `heatRequiresPump` is set |
 | `NOT_FOUND` | Schedule not found |
 | `RESUME_PENDING` | A run can be resumed or must be discarded first |
 | `PIN_REQUIRED` | PIN missing or wrong |
@@ -102,7 +103,7 @@ After 5 wrong PINs further attempts are refused for 60 s (`PIN_LOCKED`).
 | `ble` | object | Grainfather app status |
 | `runningVersion` | number | Increases when the running plan changes (reload `GetRunningSchedule`) |
 | `lastLogDateTime` | number | Time of the newest log point |
-| `tempLog` | `[{time, temp}]` | Log points newer than `data.lastDate`, **ascending**, at most 400, temp with 0.1 resolution |
+| `tempLog` | `[{time, temp}]` | Log points newer than `data.lastDate`, **ascending**, at most 120, temp with 0.1 resolution |
 | `logComplete` | bool | `false`: more points are available, request again with `lastDate` = last received time |
 
 `currentStep`: `{index, count, name, hold, phase, target, endTime, programEndTime}`;
@@ -119,8 +120,9 @@ continues at the saved rest: during a hold with the remaining hold time (re-heat
 overtime if the kettle cooled down, no second mash-in confirmation), otherwise from the start of the
 rest. Pending notifications keep their remaining time; when the run was saved during a heat-up,
 notifications relative to a rest (`stepStart`/`stepEnd`) follow the restarted rest instead. After a
-confirmed mash-in the resumed run heats to the rest temperature without asking again. A deliberate `Stop` or a safety shutdown
-deletes the saved run. Runs started by the Grainfather app are not saved. The temperature scale cannot
+confirmed mash-in the resumed run heats to the rest temperature without asking again. A deliberate `Stop` of a running program or a safety shutdown
+deletes the saved run (`Stop` while idle keeps it; use `DiscardRun`). If the controller restarts again
+while re-heating to a resumed rest, the saved run still carries the remaining hold time. Runs started by the Grainfather app are not saved. The temperature scale cannot
 be changed while a run can be resumed (`ResumeRun` refuses a run saved in another scale).
 
 Request `data`: `{ "lastDate": <number|null> }`.
@@ -131,9 +133,9 @@ Request `data`: `{ "lastDate": <number|null> }`.
 
 | Command | data | Notes |
 |---|---|---|
-| `Start` | `{selectedMashSchedule?: string, startStep?: number}` | Without schedule: manual run with the target set by `SetTemp` before the start (`NO_TARGET` otherwise; a target of a previous run is not reused). A power override set while idle is cleared at the start. `startStep`: start at this rest (0-based), earlier rests and their notifications are skipped. Refused with `FAULT_UNACKED`, `CONFIG_FAULT`, `NO_SENSOR`, `RESUME_PENDING`, `ALREADY_RUNNING`. |
+| `Start` | `{selectedMashSchedule?: string, startStep?: number}` | Without schedule: manual run with the target set by `SetTemp` before the start (`NO_TARGET` otherwise; a target of a previous run is not reused). A power override set while idle is cleared at the start. `startStep`: start at this rest (0-based), earlier rests and their notifications are skipped. Refused with `FAULT_UNACKED`, `CONFIG_FAULT`, `NO_SENSOR`, `RESUME_PENDING`, `ALREADY_RUNNING`, `PUMP_CONFLICT` (a rest from `startStep` on has pump `off` while heating requires the pump; after a resume such a rest keeps the pump running). |
 | `Stop` | – | Always allowed |
-| `Pause` / `Resume` | – | |
+| `Pause` / `Resume` | – | While paused the temperature is held by the PID (a running boost ends and is decided again after the pause) |
 | `ExtendStep` | `{minutes: 1-240, expectedStep?: number}` | `minutes` is required |
 | `SkipStep` | `{expectedStep?: number}` | Notifications inside the skipped part fire immediately |
 | `Confirm` | `{seq?: number}` | Confirms `awaitingConfirm` (malt added, lautering done, …) |
@@ -142,7 +144,7 @@ Request `data`: `{ "lastDate": <number|null> }`.
 | `ResumeRun` | – | Continues the saved run (`resume`) |
 | `DiscardRun` | – | Discards the saved run |
 | `SetTemp` | `{targetTemp: number/null}` | `> 0` and `≤ 110 °C / 230 °F`; `null` clears the override |
-| `SetOverrideOutput` | `{output: 0-100/null}` | |
+| `SetOverrideOutput` | `{output: 0-100/null}` | `APP_CONTROL` while the Grainfather app owns the run; cleared at start and stop |
 | `StartStir` | `{max, intervalStart, intervalStop}` | minutes |
 | `StopStir` | – | |
 | `GetRunningSchedule` | – | `{version, steps: [...], notifications: [...]}` |

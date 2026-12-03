@@ -273,6 +273,20 @@ inline float overTemperatureLimitC(float boilC)
     return std::min(110.0f, boilC + 8.0f);
 }
 
+// ------------------------------------------------------------------ Relais-Mindestschaltzeit
+// Regelungsbedingtes Umschalten erst, wenn der Ausgang mindestens minUs im aktuellen Zustand war
+// (Relais/Schütze: kurze Pulse und Prellen bei Sollwertwechseln). Gilt NUR für die Regelung;
+// Sicherheitsabschaltungen (outputLoop-Freigabe, Stop, Störung) schalten sofort.
+// lastSwitchUs < 0: noch nie geschaltet -> sofort erlaubt.
+inline bool switchAllowed(bool current, bool wanted, int64_t nowUs, int64_t lastSwitchUs, int64_t minUs)
+{
+    if (current == wanted)
+        return false;
+    if (minUs <= 0 || lastSwitchUs < 0)
+        return true;
+    return nowUs - lastSwitchUs >= minUs;
+}
+
 } // namespace safety
 
 #endif

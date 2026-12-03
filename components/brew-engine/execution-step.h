@@ -21,6 +21,8 @@ public:
     bool hold = false;         // Haltezeit (sonst Rampe/Aufheizen)
     bool confirmAfter = false; // nach Erreichen dieses Punkts Temperatur halten und auf Bestätigung warten
     string confirmKind;        // "start" (Einmaischen) oder "end" (Rastende)
+    bool settle = false;       // Richtung (heizen/abkühlen) erst bei Fälligkeit bestimmen
+    int resumeHoldSeconds = -1; // Wiederaufheizen nach Neustart in der Haltezeit: Resthaltezeit
 
     json to_json()
     {

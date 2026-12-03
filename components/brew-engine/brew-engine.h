@@ -249,6 +249,8 @@ private:
         time_t since;
     };
     std::optional<AwaitConfirm> awaitingConfirm;
+    bool runScheduleSaved = false; // Plan des Laufs liegt unter "runSched" im NVS
+    std::atomic<bool> buzzerBusy{false};
     bool mashInConfirmed = false; // Einmaischen der aktuellen Rast bestätigt (für das Fortsetzen)
     bool confirm(std::optional<uint32_t> seq);
 

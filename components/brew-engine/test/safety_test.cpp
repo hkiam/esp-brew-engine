@@ -164,6 +164,19 @@ static void overTemperature()
     CHECK(overTemperatureLimitC(NAN) == 108.0f);
 }
 
+static void minSwitch()
+{
+    std::puts("Relais: Mindestschaltzeit 5 s auch bei Sollwertwechseln");
+    const int64_t s = 1000000, minUs = 5 * s;
+    CHECK(switchAllowed(false, true, 0, -1, minUs));          // nie geschaltet: sofort
+    CHECK(!switchAllowed(true, true, 100 * s, 0, minUs));     // kein Wechsel
+    CHECK(!switchAllowed(true, false, 3 * s, 0, minUs));      // erst 3 s an: bleibt an
+    CHECK(switchAllowed(true, false, 5 * s, 0, minUs));       // 5 s an: aus erlaubt
+    CHECK(!switchAllowed(false, true, 11 * s, 10 * s, minUs)); // 1 s nach Aus: nicht wieder ein
+    CHECK(switchAllowed(false, true, 15 * s, 10 * s, minUs));
+    CHECK(switchAllowed(false, true, 11 * s, 10 * s, 0));      // SSR (kurzes Fenster): keine Mindestzeit
+}
+
 static void boil()
 {
     std::puts("Kochen: volle Leistung bis Siedepunkt - 1 K, dann verriegelt");
@@ -236,6 +249,20 @@ static void logs()
         n.ack(99); // größer als vorhanden -> bis zur letzten
         CHECK(n.acked() == 4 && n.oldestOpen() == nullptr);
     }
+    std::puts("Hinweise: Wiederholung für den neuesten offenen (ein alter blockiert nicht)");
+    {
+        NotifyLog n(10);
+        n.push("notification", "Hopfen alt", "", 100);
+        CHECK(n.newestOpen(true, 0)->seq == 1);
+        CHECK(n.newestOpen(true, 2000) == nullptr); // älter als die Grenze
+        n.push("confirm", "Rastende", "", 2500);
+        n.push("notification", "Stumm", "", 2600, false);
+        CHECK(n.newestOpen(true, 2000)->seq == 2);   // Stumm zählt nicht, alter Hinweis blockiert nicht
+        CHECK(n.newestOpen(false, 2000)->seq == 3);
+        n.ackOne(2);
+        CHECK(n.newestOpen(true, 2000) == nullptr);
+        CHECK(n.oldestOpen(true)->seq == 1);         // ackOne quittiert nur den einen
+    }
     std::puts("Ereignisse: begrenzte Länge");
     {
         EventLog e(2);
@@ -253,6 +280,7 @@ int main()
     compensation();
     spread();
     overTemperature();
+    minSwitch();
     boil();
     logs();
     std::printf("%d/%d Prüfungen bestanden\n", checks - failures, checks);
