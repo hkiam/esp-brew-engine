@@ -79,7 +79,7 @@ const save = async () => {
 </script>
 
 <template>
-<v-container class="spacing-playground pa-6 mt-2" fluid>
+<v-container class="pa-0" fluid>
   <v-alert :type="alertType" v-if="alert" closable @click:close="alert = ''">{{ alert }}</v-alert>
   <v-form fast-fail @submit.prevent>
 
@@ -122,7 +122,7 @@ const save = async () => {
         <v-text-field :label="$t('clientsettings.test_message')" v-model="testMessage" />
       </v-col>
       <v-col cols="3">
-        <v-btn variant="outlined" color="success" class="mt-4 mr-2" @click="testVoice"> {{ $t('clientsettings.test')
+        <v-btn color="primary" variant="tonal" class="mt-4 mr-2" @click="testVoice"> {{ $t('clientsettings.test')
           }} </v-btn>
       </v-col>
     </v-row>
@@ -136,7 +136,7 @@ const save = async () => {
 
     <v-row>
       <v-col cols="12">
-        <v-btn color="success" class="mt-4 mr-2" @click="save"> {{ $t('general.save') }} </v-btn>
+        <v-btn color="primary" variant="flat" class="mt-4 mr-2" @click="save"> {{ $t('general.save') }} </v-btn>
       </v-col>
     </v-row>
 

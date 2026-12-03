@@ -111,7 +111,7 @@ const save = async () => {
 };
 </script>
 
-<template><v-container class="pa-6" fluid>
+<template><v-container class="pa-0" fluid>
   <v-alert :type="alertType" v-if="alert" closable @click:close="alert = ''">{{ alert }}</v-alert>
   <v-form fast-fail @submit.prevent>
     <v-data-table :headers="tableHeaders" :items="HeaterConfigs" density="compact" item-value="name">
@@ -119,10 +119,10 @@ const save = async () => {
         <v-toolbar density="compact">
           <v-toolbar-title>{{ t('heaterSettings.heater_configurations') }}</v-toolbar-title>
           <v-spacer />
-          <v-btn color="secondary" variant="outlined" class="mr-5" @click="newItem()">
+          <v-btn color="primary" variant="tonal" class="mr-5" @click="newItem()">
             {{ t('heaterSettings.new_heater') }}
           </v-btn>
-          <v-btn color="secondary" variant="outlined" class="mr-5" @click="getData()">
+          <v-btn color="primary" variant="tonal" class="mr-5" @click="getData()">
             {{ t('general.refresh') }}
           </v-btn>
 
@@ -157,7 +157,7 @@ const save = async () => {
 
               <v-card-actions>
                 <v-spacer />
-                <v-btn color="blue-darken-1" variant="text" @click="closeDialog">
+                <v-btn color="primary" variant="flat" @click="closeDialog">
                   {{ t('general.close') }}
                 </v-btn>
               </v-card-actions>
@@ -168,7 +168,7 @@ const save = async () => {
               <v-card-title class="text-h5">{{ t('general.delete_message') }}</v-card-title>
               <v-card-actions>
                 <v-spacer />
-                <v-btn color="blue-darken-1" variant="text" @click="closeDeleteDialog">{{ t('general.cancel') }}</v-btn>
+                <v-btn color="primary" variant="flat" @click="closeDeleteDialog">{{ t('general.cancel') }}</v-btn>
                 <v-btn color="blue-darken-1" variant="text" @click="deleteItemOk">{{ t('general.ok') }}</v-btn>
                 <v-spacer />
               </v-card-actions>
@@ -188,7 +188,7 @@ const save = async () => {
       </template>
     </v-data-table>
 
-    <v-btn color="success" class="mt-4 mr-2" @click="save"> {{ t('general.save') }} </v-btn>
+    <v-btn color="primary" variant="flat" class="mt-4 mr-2" @click="save"> {{ t('general.save') }} </v-btn>
 
   </v-form>
 </v-container></template>

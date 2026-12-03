@@ -1,3 +1,36 @@
+# Unreleased
+- Grainfather app support: the controller can be used with the official Grainfather app over Bluetooth LE (G30 protocol emulation, see components/grainfather-ble/README.md).
+- Safety: heating is disabled without a valid (recent) temperature reading, overtemperature cut-off at 110 °C, watchdog for the PID task, sensor reconnect.
+- Bugfix: device restarted on invalid API requests, at the end of a program and on corrupt settings.
+- Bugfix: settings were written through an uninitialized NVS handle and never committed.
+- Bugfix: without a connected 1-Wire sensor the sensor search looped forever; boot hung (no web server, no BLE, task watchdog) and "Detect sensors" blocked.
+- Bugfix: stop/start in quick succession started duplicate control tasks.
+- Bugfix: schedule jumped when the clock was synchronized via SNTP after start.
+- Bugfix: heaters with 0 W ran at 100 %, stale outputs could stay on, boost transitions were delayed.
+- Wifi reconnects after connection loss, outputs are initialized before wifi.
+- Validation of PID, heater, pin and wifi settings.
+- PID: calculated every second instead of once per window (much faster reaction, esp. with small volumes), anti-windup, derivative on measurement, kI/kD now use a fixed 60 s time base (same meaning as before at the default pidLoopTime of 60 s), always calculated in °C.
+- Ramps end exactly at the step end; fixed boost target time and non-monotonic times.
+- Security: no more `Access-Control-Allow-Origin: *`; API requires `Content-Type: application/json`, same origin and a known host (DNS rebinding protection, see menuconfig). Wifi password is no longer sent to the browser. Scripts calling the API must send `Content-Type: application/json`.
+- New API command `GetStackInfo` (task stack and heap usage).
+- Safety (2nd review): a local stop (web, long press of the schedule button, overtemperature, plausibility check) blocks heating requests of the Grainfather app until the app switches heating off; the heater outputs no longer depend on a blocked lock (forced off after 3 s); plausibility checks: no temperature rise at full power (sensor outside kettle / kettle empty) and rising temperature without heating (relay stuck) stop the program with an alarm.
+- Schedule is put on hold while there is no valid temperature reading (was running on blindly).
+- Boil: configurable boiling point and boil power (PID settings). Steps with a target at or above the boiling point are capped, count as reached at boiling point − 1 K and then use the fixed boil power instead of the PID. The default "Boil 70 Min" schedule no longer hangs in overtime.
+- Schedules: pause/resume, extend rest (+5 min), skip rest; manual target override lasts for the whole rest; overtime compares against the effective target, ends on stagnation (alarm) and alarms after 30 min; cooling steps wait for the temperature to drop; robust end of boost rest; alarm at program end; temperatures with decimals; validation of schedules (max 30 steps, ranges).
+- Data command returns the current rest (name, end time), next notification, server time, pause and fault state. Start while a program is running returns an error.
+- Web UI: new control view (large values, current rest with countdown, alarms for safety shutdowns and sensor faults, Grainfather app status, pause/+5 min/skip), confirmations for stop/skip, explicit apply for target/output overrides, connection banner, polling with timeout and back-off, log delta transfer fixed (the full log was sent every 3 s), no Google Fonts request (works offline in AP mode).
+- Web UI redesign (desktop and phone): side navigation / bottom navigation, live status chip on every page, temperature gauge, rest card with countdown, step timeline, chart with planned profile and notification markers, manual start with target, start blocked with reason (offline, sensor fault, no schedule), schedule overview with profile cards, schedule editor with dirty tracking, reorder/duplicate, step and notification lists instead of tables, dark and light theme, one global live data store.
+- Safety: persistent alarm dialog on every page for safety shutdowns and sensor faults while running.
+- Safety: Reboot, FactoryReset, BootIntoRecovery, DetectTempSensors, SaveTempSettings and SaveSystemSettings are refused while a program is running (firmware and UI).
+- Web server: stale sockets are purged (`lru_purge_enable`, 7 sockets, 5 s timeouts); before, the API could hang for seconds or completely after a few browser reloads.
+- Web server: request header limit raised to 1024 bytes (`CONFIG_HTTPD_MAX_REQ_HDR_LEN`), Chrome got HTTP 431 and the UI showed no data.
+- Web server: reloading a sub page (e.g. /mashschedules) serves the UI instead of redirecting to /.
+- Web UI: HTTP errors count as connection loss (before, the UI looked connected while no data arrived).
+- Web development: simulated controller (`MOCK=1 yarn dev`) and proxy to a real device (`BREW_TARGET=http://192.168.4.1 yarn dev`), no firmware CORS setting needed.
+- Settings save errors (NVS) are reported to the UI.
+- Requires ESP-IDF >= 5.3 (tested with 5.4.1).
+- Full review with status: docs/REVIEW-2026-12.md.
+
 # Version 1.5.0
 - Added I18n Translation system.
 - Added Translations (de,nl).

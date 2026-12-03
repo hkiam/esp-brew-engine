@@ -2,6 +2,7 @@
 #define _Heater_H_
 
 #include "nlohmann_json.hpp"
+#include "json-util.h"
 
 using namespace std;
 using json = nlohmann::json;
@@ -16,9 +17,10 @@ public:
     uint16_t watt;
     bool useForMash;
     bool useForBoil;
-    uint8_t burnTime; // runtime burn Time flag, doesn't go to json, in %
-    bool burn;        // runtime burn flag true means burn now
-    bool enabled;     // runtime flag to make it easyer to filter in loops, is set based on mode and mash/boil
+    uint8_t burnTime = 0;  // runtime burn Time flag, doesn't go to json, in %
+    bool burn = false;     // runtime burn flag true means burn now
+    bool offInWindow = false; // runtime: in diesem Schaltfenster bereits abgeschaltet (max. ein Ein-Puls je Fenster)
+    bool enabled = false;  // runtime flag to make it easyer to filter in loops, is set based on mode and mash/boil
 
     json to_json()
     {
@@ -36,37 +38,13 @@ public:
 
     void from_json(const json &jsonData)
     {
-        this->id = jsonData["id"].get<uint>();
-        this->name = jsonData["name"].get<string>();
-        this->preference = jsonData["preference"].get<uint>();
-        this->pinNr = (gpio_num_t)jsonData["pinNr"].get<uint>();
-
-        if (!jsonData["watt"].is_null() && jsonData["watt"].is_number())
-        {
-            this->watt = (uint16_t)jsonData["watt"];
-        }
-        else
-        {
-            this->watt = 0;
-        }
-
-        if (!jsonData["useForMash"].is_null() && jsonData["useForMash"].is_boolean())
-        {
-            this->useForMash = jsonData["useForMash"];
-        }
-        else
-        {
-            this->useForMash = true;
-        }
-
-        if (!jsonData["useForBoil"].is_null() && jsonData["useForBoil"].is_boolean())
-        {
-            this->useForBoil = jsonData["useForBoil"];
-        }
-        else
-        {
-            this->useForBoil = true;
-        }
+        this->id = jsonData.at("id").get<uint>();
+        this->name = jsonutil::optString(jsonData, "name", "");
+        this->preference = jsonutil::optNumber<uint>(jsonData, "preference", 0);
+        this->pinNr = (gpio_num_t)jsonData.at("pinNr").get<uint>();
+        this->watt = jsonutil::optNumber<uint16_t>(jsonData, "watt", 0);
+        this->useForMash = jsonutil::optBool(jsonData, "useForMash", true);
+        this->useForBoil = jsonutil::optBool(jsonData, "useForBoil", true);
 
         this->burnTime = 0;
         this->burn = false;

@@ -2,6 +2,7 @@
 #define _TemperatureSensor_H_
 
 #include "nlohmann_json.hpp"
+#include "json-util.h"
 
 using namespace std;
 using json = nlohmann::json;
@@ -17,8 +18,10 @@ public:
     bool connected;
     float compensateAbsolute;
     float compensateRelative;
-    float lastTemp;
-    ds18b20_device_handle_t handle;
+    float lastTemp = 0;
+    ds18b20_device_handle_t handle = NULL;
+    uint8_t failCount = 0; // aufeinanderfolgende Lesefehler (Laufzeit)
+    float lastRawC = NAN;  // letzter Rohwert des DS18B20 in °C (85-°C-Filter)
 
     json to_json()
     {
@@ -38,48 +41,17 @@ public:
 
     void from_json(const json &jsonData)
     {
-        string stringId = jsonData["id"].get<string>(); // js doesn't support uint64_t, so we convert it from string
+        string stringId = jsonData.at("id").get<string>(); // js doesn't support uint64_t, so we convert it from string
         uint64_t sensorId = std::stoull(stringId);
 
         this->id = sensorId;
-        this->name = (string)jsonData["name"];
-        this->color = (string)jsonData["color"];
-
-        if (!jsonData["show"].is_null() && jsonData["show"].is_boolean())
-        {
-            this->show = jsonData["show"];
-        }
-        else
-        {
-            this->show = true;
-        }
-
-        if (!jsonData["useForControl"].is_null() && jsonData["useForControl"].is_boolean())
-        {
-            this->useForControl = jsonData["useForControl"];
-        }
-        else
-        {
-            this->useForControl = true;
-        }
-
-        if (!jsonData["compensateAbsolute"].is_null() && jsonData["compensateAbsolute"].is_number_float())
-        {
-            this->compensateAbsolute = (float)jsonData["compensateAbsolute"];
-        }
-        else
-        {
-            this->compensateAbsolute = 0;
-        }
-
-        if (!jsonData["compensateRelative"].is_null() && jsonData["compensateRelative"].is_number_float())
-        {
-            this->compensateRelative = (float)jsonData["compensateRelative"];
-        }
-        else
-        {
-            this->compensateRelative = 1;
-        }
+        this->name = jsonutil::optString(jsonData, "name", "");
+        this->color = jsonutil::optString(jsonData, "color", "#ffffff");
+        this->show = jsonutil::optBool(jsonData, "show", true);
+        this->useForControl = jsonutil::optBool(jsonData, "useForControl", true);
+        // früher nur bei Gleitkommawerten übernommen: ganzzahlige Eingaben (z. B. 1) gingen verloren
+        this->compensateAbsolute = jsonutil::optNumber<float>(jsonData, "compensateAbsolute", 0.0f);
+        this->compensateRelative = jsonutil::optNumber<float>(jsonData, "compensateRelative", 1.0f);
 
         // will be set by detection
         this->connected = false;

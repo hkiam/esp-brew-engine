@@ -2538,8 +2538,10 @@ JSON_HEDLEY_DIAGNOSTIC_POP
 
 // allow overriding assert
 #if !defined(JSON_ASSERT)
-    #include <cassert> // assert
-    #define JSON_ASSERT(x) assert(x)
+    // esp-brew-engine: Zugriff auf fehlende Schlüssel per const operator[] soll eine fangbare
+    // Exception werfen statt per assert() das Gerät (mitten im Heizbetrieb) neu zu starten.
+    #include <stdexcept>
+    #define JSON_ASSERT(x) do { if (!(x)) { throw std::runtime_error("json: invalid access (" #x ")"); } } while (false)
 #endif
 
 // allow to access some private functions (needed by the test suite)

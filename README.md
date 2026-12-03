@@ -28,10 +28,55 @@ It is open source and build in c++ using esp-idf RTOS.
 - (Optional) Hardware I2C 20x4 display.
 - (Optional) Hardware control buttons.
 
-## Screenshots
+## Grainfather app
 
-![Alt text](images/control.png "Control")
-![Alt text](images/mash_schedules.png "Schedules")
+The controller can be used with the official Grainfather app (Bluetooth LE): it emulates a
+Grainfather G30 controller (heat, set point, pump, power mode, recipe sessions with mash steps,
+sparge, boil additions and timers). Enable/disable via `menuconfig` → *BrewEngine Config* →
+`GF_BLE_ENABLED`. Details: [components/grainfather-ble/README.md](components/grainfather-ble/README.md).
+
+A local stop always wins: stopping in the web UI, holding the schedule button for 2 s (emergency
+stop, also during an app session), overtemperature or a failed plausibility check switch the heating
+off and block heating requests from the app until the app itself switches heating off.
+
+## Safety and boil
+
+- Heating only with a valid temperature reading; overtemperature cut-off at 110 °C; PID watchdog.
+- Plausibility checks: no temperature rise at full power for 10 min (sensor outside the kettle,
+  kettle empty) or rising temperature without heating (relay/SSR stuck) stop the program with an alarm.
+- The schedule is put on hold while there is no valid temperature reading.
+- Boil: set the boiling point (lower at altitude, about −1 °C per 300 m) and the boil power in the
+  PID settings. Steps with a target at or above the boiling point use the fixed boil power once the
+  temperature is within 1 K of the boiling point.
+
+## Web interface
+
+The web interface works on desktop and phone (responsive layout: side navigation on wide screens,
+bottom navigation on phones) and is served by the controller itself, it needs no internet access.
+
+- **Control:** large temperature gauge with set point and heater power, current rest with countdown,
+  program end and next notification, Pause / +5 min / Skip rest, Stop (with confirmation that states
+  the consequences), step timeline, temperature chart with the planned profile and notifications.
+  Start from a schedule or manually with a fixed target; start is blocked (with the reason) while
+  offline, without a valid sensor reading or without a selected schedule.
+- **Intervening:** target and power override are drafted first and only sent with *Apply*.
+- **Alarms:** safety shutdowns (overtemperature, plausibility, sensor fault while running) open a
+  persistent alarm dialog on every page; due notifications are shown as dialog with sound, speech and
+  vibration. The status chip in the title bar shows temperature and state on every page; a banner
+  appears when the controller cannot be reached (HTTP errors count as connection loss).
+- **Safety lock:** reboot, factory reset, recovery, sensor detection and saving temperature/system
+  settings are refused by the firmware while a program is running (and disabled in the UI).
+- **Schedules:** overview cards with temperature profile, editor with step and notification lists,
+  reordering, duplicate, unsaved-changes warning; the running schedule cannot be deleted.
+
+### Screenshots
+
+![Control](images/control.png "Control (desktop, running mash)")
+![Phone](images/control_phone.png "Phone: control, schedules, more")
+![Schedules](images/mash_schedules.png "Schedules")
+![Alarm](images/alarm.png "Safety shutdown")
+
+Web development (simulated controller, proxy to a real device): see [web/README.md](web/README.md).
 
 ## Supported Devices
 
@@ -119,5 +164,4 @@ Added three configurable, debounced, active-low button inputs:
 ## Planned Features (possible)
 - Backup and Restore config data.
 - Resume maish from custom timepoint.
-- Pauze function.
 - Dns server so when in AP mode the resolving the hostname works.

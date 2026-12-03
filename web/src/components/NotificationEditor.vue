@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { INotification, defaultNotification } from "@/interfaces/INotification";
-import { mdiDelete, mdiPencil } from "@mdi/js";
-import { ref, watch } from "vue";
+import { mdiBellOutline, mdiBellOffOutline, mdiDelete, mdiPlus } from "@mdi/js";
+import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 const { t } = useI18n({ useScope: "global" });
 
@@ -30,18 +30,23 @@ watch(
   },
 );
 
-// Notifications
-const tableNotificationsHeaders = ref<Array<any>>([
-  { title: t("notificationEditor.name"), key: "name", align: "start" },
-  { title: t("notificationEditor.time_from_start"), key: "timeFromStart", align: "start" },
-  { title: t("notificationEditor.buzzer"), key: "buzzer", align: "start" },
-  { title: t("notificationEditor.actions"), key: "actions", sortable: false },
-]);
-const sortNotificationsBy = ref<Array<any>>([{ key: "index", order: "asc" }]);
+
+// Anzeige nach Zeitpunkt sortiert
+const sortedNotifications = computed(() => [...notifications.value].sort((a, b) => a.timeFromStart - b.timeFromStart));
 
 const showNotificationDialog = ref<boolean>(false);
 const showNotificationDeleteDialog = ref<boolean>(false);
-const editingNotification = ref<INotification>(defaultNotification);
+const editingNotification = ref<INotification>({ ...defaultNotification });
+// Bearbeitet wird eine Kopie; erst "Übernehmen" ersetzt bzw. fügt ein (früher direkt am Objekt,
+// neue Hinweise standen schon beim Öffnen in der Liste)
+const editingOriginal = ref<INotification | null>(null);
+const notificationForm = ref<any>(null);
+
+const timeRules = [
+  (v: any) => (v !== "" && v != null && Number.isFinite(Number(v))) || t("general.required"),
+  (v: any) => (Number(v) >= 0 && Number(v) <= 2880) || t("general.value_range", { min: 0, max: 2880 }),
+];
+const nameRules = [(v: any) => (typeof v === "string" && v.trim() !== "") || t("general.required")];
 
 const closeDialog = async () => {
   showNotificationDialog.value = false;
@@ -52,94 +57,121 @@ const closeDeleteDialog = async () => {
 };
 
 const editNotification = async (item: INotification) => {
-  editingNotification.value = item;
+  editingOriginal.value = item;
+  editingNotification.value = { ...item };
   showNotificationDialog.value = true;
 };
 
 const newNotification = async () => {
-  const notification = { ...defaultNotification };
-
-  notifications.value.push(notification);
-
-  editingNotification.value = notification;
+  editingOriginal.value = null;
+  editingNotification.value = { ...defaultNotification };
   showNotificationDialog.value = true;
 };
 
+const applyNotification = async () => {
+  const result = await notificationForm.value?.validate();
+  if (result && result.valid === false) {
+    return;
+  }
+  const edited = { ...editingNotification.value, timeFromStart: Math.round(Number(editingNotification.value.timeFromStart)) };
+  if (editingOriginal.value == null) {
+    notifications.value.push(edited);
+  } else {
+    const original = editingOriginal.value;
+    notifications.value = notifications.value.map((n) => (n === original ? edited : n));
+  }
+  showNotificationDialog.value = false;
+};
+
 const openNotificationsDeleteDialog = async (item: INotification) => {
-  editingNotification.value = item;
+  editingOriginal.value = item;
+  editingNotification.value = { ...item };
   showNotificationDeleteDialog.value = true;
 };
 
 const notificationDeleteItemOk = async () => {
-  notifications.value = notifications.value.filter((s) => s !== editingNotification.value);
+  const original = editingOriginal.value;
+  notifications.value = notifications.value.filter((s) => s !== original);
 
   closeDeleteDialog();
 };
 </script>
 
 <template>
-  <v-data-table :sort-by="sortNotificationsBy" :items-per-page="itemsPerPage" :headers="tableNotificationsHeaders" :items="notifications" density="compact" item-value="name">
-    <template v-slot:top>
-      <v-toolbar density="compact">
-        <v-toolbar-title>{{ props.label }}</v-toolbar-title>
-        <v-spacer />
-        <v-btn color="secondary" variant="outlined" class="mr-5" v-if="allowNew" @click="newNotification()">
-          {{ t('notificationEditor.new_notification') }}
-        </v-btn>
+  <div>
+    <div class="d-flex align-center mb-2">
+      <div class="text-subtitle-1 font-weight-bold mr-auto">{{ props.label }}</div>
+      <v-btn v-if="allowNew" color="primary" variant="tonal" :prepend-icon="mdiPlus" @click="newNotification()">{{ t("notificationEditor.new_notification") }}</v-btn>
+    </div>
 
-        <v-dialog v-model="showNotificationDialog" max-width="500px">
-          <v-card>
-            <v-toolbar density="compact" color="dialog-header">
-              <v-toolbar-title>{{ t('general.edit') }}</v-toolbar-title>
-            </v-toolbar>
+    <div v-if="sortedNotifications.length === 0" class="empty text-body-2 text-medium-emphasis">{{ t("notificationEditor.empty") }}</div>
 
-            <v-card-text>
-              <v-container>
-                <v-row>
-                  <v-text-field maxlength="25" v-model="editingNotification.name" :label='t("notificationEditor.name")' />
-                </v-row>
-                <v-row>
-                  <v-text-field type="number" v-model.number="editingNotification.timeFromStart" :label='t("notificationEditor.time_from_start")' />
-                </v-row>
-                <v-row>
-                  <v-switch v-model="editingNotification.buzzer" :label='t("notificationEditor.buzzer")' color="red" />
-                </v-row>
-                <v-row>
-                  <v-textarea v-model="editingNotification.message" :label='t("notificationEditor.message")' />
-                </v-row>
-              </v-container>
-            </v-card-text>
+    <div v-for="(item, i) in sortedNotifications" :key="`${item.name}-${i}`" class="n-row">
+      <v-icon :icon="item.buzzer ? mdiBellOutline : mdiBellOffOutline" class="text-medium-emphasis" />
+      <div class="n-main" role="button" tabindex="0" @click="editNotification(item)" @keyup.enter="editNotification(item)">
+        <div class="d-flex align-baseline">
+          <span class="font-weight-medium text-truncate mr-auto">{{ item.name }}</span>
+          <span class="tabular font-weight-bold ml-2">+{{ item.timeFromStart }} min</span>
+        </div>
+        <div v-if="item.message" class="text-caption text-medium-emphasis text-truncate">{{ item.message }}</div>
+      </div>
+      <v-btn size="small" variant="text" :icon="mdiDelete" :aria-label="t('general.delete')" @click="openNotificationsDeleteDialog(item)" />
+    </div>
 
-            <v-card-actions>
-              <v-spacer />
-              <v-btn color="blue-darken-1" variant="text" @click="closeDialog">
-                {{ t('general.close') }}
-              </v-btn>
-            </v-card-actions>
-          </v-card>
-        </v-dialog>
-        <v-dialog v-model="showNotificationDeleteDialog" max-width="500px">
-          <v-card>
-            <v-card-title class="text-h5">{{ t('general.delete_message') }}</v-card-title>
-            <v-card-actions>
-              <v-spacer />
-              <v-btn color="blue-darken-1" variant="text" @click="closeDeleteDialog">{{ t('general.cancel')
-              }}</v-btn>
-              <v-btn color="blue-darken-1" variant="text" @click="notificationDeleteItemOk">{{t('general.ok')
-              }}</v-btn>
-              <v-spacer />
-            </v-card-actions>
-          </v-card>
-        </v-dialog>
-      </v-toolbar>
-    </template>
-    <template v-slot:[`item.actions`]="{ item }">
-      <v-icon size="small" class="me-2" @click="editNotification(item)" :icon="mdiPencil" />
-      <v-icon size="small" @click="openNotificationsDeleteDialog(item)" :icon="mdiDelete" />
-    </template>
-    <template v-slot:[`item.buzzer`]="{ item }">
-      <v-checkbox-btn class="align-right justify-center" v-model="item.buzzer" disabled />
-    </template>
+    <v-dialog v-model="showNotificationDialog" max-width="500px" persistent>
+      <v-card>
+        <v-card-title class="pt-4">{{ editingOriginal == null ? t("notificationEditor.new_notification") : t("general.edit") }}</v-card-title>
+        <v-card-text>
+          <v-form ref="notificationForm" @submit.prevent>
+            <v-text-field maxlength="25" v-model="editingNotification.name" :rules="nameRules" :label="t('notificationEditor.name')" class="mb-2" />
+            <v-text-field type="number" inputmode="numeric" v-model.number="editingNotification.timeFromStart" :rules="timeRules" min="0" max="2880" suffix="min"
+              :label="t('notificationEditor.time_from_start')" class="mb-2" />
+            <v-switch v-model="editingNotification.buzzer" :label="t('notificationEditor.buzzer')" hide-details class="mb-2" />
+            <v-textarea v-model="editingNotification.message" :label="t('notificationEditor.message')" rows="3" auto-grow />
+          </v-form>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="closeDialog">{{ t("general.cancel") }}</v-btn>
+          <v-btn color="primary" variant="flat" @click="applyNotification">{{ t("general.apply") }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
 
-  </v-data-table>
+    <v-dialog v-model="showNotificationDeleteDialog" max-width="420px">
+      <v-card>
+        <v-card-title class="pt-4">{{ t("general.delete_message") }}</v-card-title>
+        <v-card-text>{{ editingNotification.name }}</v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="closeDeleteDialog">{{ t("general.cancel") }}</v-btn>
+          <v-btn color="error" variant="flat" @click="notificationDeleteItemOk">{{ t("general.delete") }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+  </div>
 </template>
+
+<style scoped>
+.n-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 4px 10px 12px;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 12px;
+  margin-bottom: 8px;
+  background: rgb(var(--v-theme-surface));
+}
+.n-main {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.empty {
+  padding: 16px;
+  border: 1px dashed rgba(var(--v-border-color), 0.2);
+  border-radius: 12px;
+  text-align: center;
+}
+</style>

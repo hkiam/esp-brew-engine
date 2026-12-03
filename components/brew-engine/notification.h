@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include "nlohmann_json.hpp"
+#include "json-util.h"
 
 using namespace std;
 using namespace std::chrono;
@@ -15,8 +16,8 @@ public:
     string message;
     int timeFromStart;
     system_clock::time_point timePoint;
-    bool buzzer;
-    bool done;
+    bool buzzer = true;
+    bool done = false;
 
     json to_json()
     {
@@ -39,15 +40,11 @@ public:
 
     void from_json(const json &jsonData)
     {
-        this->name = jsonData["name"].get<string>();
-        this->timeFromStart = jsonData["timeFromStart"].get<int>();
-        this->buzzer = jsonData["buzzer"].get<bool>();
+        this->name = jsonutil::optString(jsonData, "name", "");
+        this->timeFromStart = jsonData.at("timeFromStart").get<int>();
+        this->buzzer = jsonutil::optBool(jsonData, "buzzer", true);
         this->done = false; // this can never come from json, always from control loop
-
-        if (!jsonData["message"].is_null() && jsonData["message"].is_string())
-        {
-            this->message = jsonData["message"];
-        }
+        this->message = jsonutil::optString(jsonData, "message", this->message);
     }
 
 protected:

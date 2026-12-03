@@ -112,7 +112,7 @@ const abvPrimedRounded = computed(() => Math.round(abvPrimed.value * 100) / 100)
 </script>
 
 <template>
-  <v-container class="spacing-playground pa-6" fluid>
+  <v-container class="pa-0" fluid>
     <v-form fast-fail @submit.prevent>
       <v-row>
         <v-col cols="12" md="3">

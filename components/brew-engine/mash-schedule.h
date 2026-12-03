@@ -3,6 +3,7 @@
 
 #include <deque>
 #include "nlohmann_json.hpp"
+#include "json-util.h"
 #include "mash-step.h"
 #include "notification.h"
 
@@ -13,10 +14,21 @@ class MashSchedule
 {
 public:
     string name;
-    bool boil;      // if true boil else mash
-    bool temporary; // will not be saved to flash
+    bool boil = false;      // if true boil else mash
+    bool temporary = false; // will not be saved to flash
     std::deque<MashStep *> steps;
     std::deque<Notification *> notifications;
+
+    MashSchedule() = default;
+    MashSchedule(const MashSchedule &) = delete;
+    MashSchedule &operator=(const MashSchedule &) = delete;
+    ~MashSchedule()
+    {
+        for (auto step : this->steps)
+            delete step;
+        for (auto notification : this->notifications)
+            delete notification;
+    }
 
     json to_json()
     {
@@ -52,47 +64,44 @@ public:
 
     void from_json(const json &jsonData)
     {
-        this->name = jsonData["name"];
+        this->name = jsonData.at("name").get<string>();
+        this->boil = jsonutil::optBool(jsonData, "boil", false);           // ältere Programme ohne "boil"
+        this->temporary = jsonutil::optBool(jsonData, "temporary", false);
 
-        if (!jsonData["boil"].is_null() && jsonData["boil"].is_boolean())
+        auto steps = jsonData.find("steps");
+        if (steps != jsonData.end() && steps->is_array())
         {
-            this->boil = jsonData["boil"].get<bool>();
-        }
-        else
-        {
-            this->boil = false;
-        }
-
-        if (jsonData.contains("temporary") && !jsonData["temporary"].is_null() && jsonData["temporary"].is_boolean())
-        {
-            this->temporary = jsonData["temporary"].get<bool>();
-        }
-        else
-        {
-            this->temporary = false;
-        }
-
-        json steps = jsonData["steps"];
-
-        for (auto &el : steps.items())
-        {
-            auto jStep = el.value();
-
-            auto step = new MashStep();
-            step->from_json(jStep);
-            this->steps.push_back(step);
-        }
-
-        json notifications = jsonData["notifications"];
-
-        if (notifications.is_array())
-        {
-            for (auto &el : notifications.items())
+            for (const auto &jStep : *steps)
             {
-                auto jNotification = el.value();
+                auto step = new MashStep();
+                try
+                {
+                    step->from_json(jStep);
+                }
+                catch (...)
+                {
+                    delete step;
+                    throw;
+                }
+                this->steps.push_back(step);
+            }
+        }
 
+        auto notifications = jsonData.find("notifications");
+        if (notifications != jsonData.end() && notifications->is_array())
+        {
+            for (const auto &jNotification : *notifications)
+            {
                 auto notification = new Notification();
-                notification->from_json(jNotification);
+                try
+                {
+                    notification->from_json(jNotification);
+                }
+                catch (...)
+                {
+                    delete notification;
+                    throw;
+                }
                 this->notifications.push_back(notification);
             }
         }

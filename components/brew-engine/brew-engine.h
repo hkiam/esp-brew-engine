@@ -13,6 +13,7 @@
 #include "esp_log.h"
 #include <esp_http_server.h>
 #include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_lcd_io_i2c.h"
@@ -27,6 +28,13 @@
 #include <ranges>
 #include <map>
 #include <vector>
+#include <atomic>
+#include <mutex>
+#include <optional>
+#include <deque>
+#include <cmath>
+#include <algorithm>
+#include <cctype>
 
 #include "onewire_bus.h"
 #include "ds18b20.h"
@@ -34,6 +42,7 @@
 #include "mqtt_client.h"
 
 #include "pidController.hpp"
+#include "plausibility.h"
 
 #include "heater.h"
 
@@ -67,9 +76,39 @@ using std::cout;
 using std::endl;
 using json = nlohmann::json;
 
+// Steuerung durch eine externe Quelle (z. B. Grainfather-App über BLE). Temperaturen in °C.
+struct ExternalControl
+{
+    bool heat = false;                       // Heizung freigegeben
+    float targetC = 0;                       // Solltemperatur
+    bool boil = false;                       // Kochregelung/-heizungen verwenden
+    std::optional<uint8_t> powerPercent;     // feste Leistung statt PID
+    bool pump = false;                       // Pumpe/Rührwerk
+    bool session = false;                    // externe Rezept-Session aktiv
+    float boilTempC = 100;                   // Siedepunkt laut App (Befehl 'E')
+
+    bool operator==(const ExternalControl &o) const = default;
+};
+
 class BrewEngine
 {
 private:
+    // Argument der Steuer-Tasks: jede start()-Runde bekommt eine eigene Generation, damit
+    // Tasks einer gestoppten Runde sicher enden (früher: Stop+Start <1 s -> doppelte Tasks).
+    struct LoopArg
+    {
+        BrewEngine *engine;
+        uint32_t generation;
+    };
+    bool loopAlive(uint32_t generation) const { return this->run && this->controlRun && this->controlGeneration == generation; }
+    void startControlTasks(bool withSchedule);
+    void stopUnlocked(bool latchExternal = true); // latchExternal: App darf nicht selbst wieder einschalten
+    void allHeatersOff();
+    bool temperatureValid();
+    void shiftRunningTimes(std::chrono::seconds delta);
+    static bool validOutputPin(int pin);
+    void initOutputPin(gpio_num_t pin);
+
     static void readLoop(void *arg);
     static void pidLoop(void *arg);
     static void outputLoop(void *arg);
@@ -93,11 +132,11 @@ private:
     void readSystemSettings();
     void readSettings();
     void saveMashSchedules();
-    void setMashSchedule(const json &jSchedule);
+    void setMashSchedule(const json &jSchedule, bool persist);
     void savePIDSettings();
-    void saveSystemSettingsJson(const json &config);
+    void saveSystemSettingsJson(json config); // Kopie: fehlende Felder werden per operator[] als null gelesen
     void addDefaultMash();
-    void start();
+    bool start(string *error = nullptr);
     void loadSchedule();
     void recalculateScheduleAfterOverTime();
     void stop();
@@ -148,17 +187,70 @@ private:
     double boilkD = 2;
 
     uint16_t pidLoopTime = 60; // time in seconds for a full loop,
-    bool resetPitTime = false; // bool to reset pit , we do this when out target changes
+    std::atomic<bool> resetPitTime{false}; // bool to reset pit , we do this when out target changes
     float tempMargin = 0.5;    // we don't want to nitpick about 0.5°C, water heating is not that percise
 
     uint8_t boostModeUntil = 85;
 
+    // Kochen: Schritte mit Ziel >= Siedepunkt werden auf den Siedepunkt begrenzt und gelten ab
+    // Siedepunkt - 1 K als erreicht; danach heizt eine feste Kochleistung statt des PID
+    // (der PID köchelt am Siedepunkt nur, weil die Temperatur dort nicht weiter steigt).
+    float boilTemperatureC = 100;   // einstellbar (Höhenlage)
+    uint8_t boilPowerPercent = 100; // feste Leistung beim Kochen
+    float activeBoilTempC();        // App-Siedepunkt, wenn die App regelt, sonst Einstellung
+    float boilPointDisplay();       // Siedepunkt in der Anzeigeeinheit
+    float kelvinDisplay(float k) { return this->temperatureScale == Fahrenheit ? k * 1.8f : k; }
+
+    // Ablauf
+    bool paused = false;            // Plan angehalten (Temperatur wird weiter gehalten)
+    string faultMessage;            // letzte Schutzabschaltung (bis zum nächsten Start)
+    bool plausibilityChecks = true;
+    struct ControlState
+    {
+        bool resetPIDNextStep = false;
+        float boostUntil = NAN;
+        bool boostDone = false;
+        float restMaxTemp = -1000;
+        int64_t restStartUs = 0;
+        int64_t overTimeStartUs = 0;
+        bool overTimeAlarmed = false;
+        std::deque<std::pair<int64_t, float>> overTimeSamples;
+    };
+    void controlTick(ControlState &st, system_clock::time_point now);
+    bool skipStep();
+    string validateSchedule(MashSchedule *schedule);
+
+    // Sicherheit
+    float maxSafeTemperatureC = 110;           // darüber: Heizung aus, Programm stoppt
+    std::atomic<int64_t> lastValidTemperatureUs{0}; // Zeitpunkt der letzten gültigen Messung
+    std::atomic<int64_t> pidHeartbeatUs{0};    // outputLoop schaltet ab, wenn der PID-Task hängt
+    bool sensorFault = false;
+
+    // Synchronisation: stateMutex schützt Programm-/Schedule-/Log-Zustand,
+    // sensorMutex den 1-Wire-Bus und die Sensorliste. Reihenfolge immer state -> sensor.
+    std::recursive_mutex stateMutex;
+    std::recursive_mutex sensorMutex;
+    std::atomic<uint32_t> controlGeneration{0};
+
+    // minimal freier Stack je Task (Review #27, Kommando GetStackInfo)
+    std::mutex stackMutex;
+    std::map<string, uint32_t> stackFreeMin;
+    void noteStack(const char *name);
+
+    // externe Steuerung (BLE)
+    bool extActive = false;
+    bool extStirOwned = false;
+    ExternalControl extApplied;
+    bool extOwnsRun = false;                   // laufende Regelung wurde von der App gestartet
+    bool extBlocked = false;                   // nach lokalem Stop: Heizen der App ignorieren bis "Heizung aus"
+    std::atomic<bool> extStopRequest{false};  // G30-Kern soll Heizung aus melden
+
     // execution
-    bool run = false;
-    bool controlRun = false;   // true when a program is running
+    std::atomic<bool> run{false};
+    std::atomic<bool> controlRun{false}; // true when a program is running
     bool boilRun = false;      // true when a boil schedule  is running
-    bool skipTempLoop = false; // When we are changing temp settings we temporarily need to skip our temp loop
-    BoostStatus boostStatus;   // Status of boost
+    bool outputsInitialized = false;
+    std::atomic<BoostStatus> boostStatus{Off}; // Status of boost
 
     bool inOverTime = false; // when a step time isn't reached we go in overtime, we need this to know that we need recalcualtion
 
@@ -207,7 +299,8 @@ private:
     // stirring/pumping
     TaskHandle_t stirLoopHandle = NULL;
     string stirStatusText = "Idle";
-    bool stirRun = false;
+    std::atomic<bool> stirRun{false};
+    std::atomic<uint32_t> stirGeneration{0};
     uint16_t stirTimeSpan = 10; // stir timespan in minutes
     uint16_t stirIntervalStart = 0;
     uint16_t stirIntervalStop = 5;
@@ -219,7 +312,18 @@ private:
 
 public:
     BrewEngine(SettingsManager *settingsManager); // constructor
+    void InitOutputs(); // GPIOs so früh wie möglich in sicheren Zustand (vor WLAN-Aufbau)
     void Init();
+
+    // Schnittstelle für externe Steuerung (Grainfather-BLE). Threadsicher.
+    void SetExternalControl(const ExternalControl &control);
+    bool ConsumeExternalStopRequest(); // true einmalig nach einem lokalen Stop während App-Heizen
+    float GetTemperatureC(); // NaN, wenn kein gültiger Messwert vorliegt
+    int GetOutputPercent();
+    void Beep(uint8_t count = 1);
+    std::function<void()> PressSetCallback;          // Schedule-Taster während externer Session = SET
+    std::function<string()> ExternalStatusText;      // Zeile 4 im Display
+    std::function<json()> ExternalStatusJson;        // Zusatzinfo im "Data"-Kommando
 
     string Hostname;
 

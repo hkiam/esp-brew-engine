@@ -1,10 +1,12 @@
 <script lang="ts" setup>
 import WebConn from "@/helpers/webConn";
+import { useLiveStore } from "@/store/live";
 import { ITempSensor } from "@/interfaces/ITempSensor";
 import { mdiDelete, mdiPalette, mdiPencil } from "@mdi/js";
 import { inject, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 const { t } = useI18n({ useScope: "global" });
+const live = useLiveStore();
 
 const webConn = inject<WebConn>("webConn");
 
@@ -125,7 +127,9 @@ const save = async () => {
 </script>
 
 <template>
-  <v-container class="pa-6" fluid>
+  <v-container class="pa-0" fluid>
+    <!-- Betriebssicherheit: die Firmware lehnt diese Aktionen während eines Laufs ab -->
+    <v-alert v-if="live.running" type="warning" class="mb-4">{{ t("general.locked_while_running") }}</v-alert>
     <v-alert :type="alertType" v-if="alert" closable @click:close="alert = ''">{{ alert }}</v-alert>
     <v-form fast-fail @submit.prevent>
       <v-data-table :headers="tableHeaders" :items="tempSensors" density="compact" item-value="name">
@@ -133,10 +137,10 @@ const save = async () => {
           <v-toolbar density="compact">
             <v-toolbar-title>{{ t('tempSettings.temp_sensors') }}</v-toolbar-title>
             <v-spacer />
-            <v-btn color="secondary" variant="outlined" class="mr-5" @click="getData()">
+            <v-btn color="primary" variant="tonal" class="mr-5" @click="getData()">
               {{ t('general.refresh') }}
             </v-btn>
-            <v-btn color="secondary" variant="outlined" class="mr-5" @click="detectTempSensors()">
+            <v-btn color="primary" variant="tonal" class="mr-5" :disabled="live.running" @click="detectTempSensors()">
               {{ t('tempSettings.detect') }}
             </v-btn>
 
@@ -171,7 +175,7 @@ const save = async () => {
 
                 <v-card-actions>
                   <v-spacer />
-                  <v-btn color="blue-darken-1" variant="text" @click="closeDialog">
+                  <v-btn color="primary" variant="flat" @click="closeDialog">
                     {{ t('general.close') }}
                   </v-btn>
                 </v-card-actions>
@@ -182,7 +186,7 @@ const save = async () => {
                 <v-card-title class="text-h5">{{ t('general.delete_message') }}</v-card-title>
                 <v-card-actions>
                   <v-spacer />
-                  <v-btn color="blue-darken-1" variant="text" @click="closeDeleteDialog">{{ t('general.cancel')}}</v-btn>
+                  <v-btn color="primary" variant="flat" @click="closeDeleteDialog">{{ t('general.cancel')}}</v-btn>
                   <v-btn color="blue-darken-1" variant="text" @click="deleteItemOk">{{ t('general.ok') }}</v-btn>
                   <v-spacer />
                 </v-card-actions>
@@ -208,7 +212,7 @@ const save = async () => {
         </template>
       </v-data-table>
 
-      <v-btn color="success" class="mt-4 mr-2" @click="save"> {{ t('general.save') }} </v-btn>
+      <v-btn color="primary" variant="flat" class="mt-4 mr-2" :disabled="live.running" @click="save"> {{ t('general.save') }} </v-btn>
 
     </v-form>
   </v-container>

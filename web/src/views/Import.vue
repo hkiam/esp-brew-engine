@@ -11,7 +11,6 @@ import { IMashStep } from "@/interfaces/IMashStep";
 import { INotification } from "@/interfaces/INotification";
 import { ITitleValue } from "@/interfaces/ITitleValue";
 import { useAppStore } from "@/store/app";
-import { mdiHelp } from "@mdi/js";
 import { inject, ref } from "vue";
 import { useI18n } from "vue-i18n";
 const { t } = useI18n({ useScope: "global" });
@@ -19,8 +18,9 @@ const { t } = useI18n({ useScope: "global" });
 const webConn = inject<WebConn>("webConn");
 const appStore = useAppStore();
 
-const alert = ref<string>("");
-const alertType = ref<"error" | "success" | "warning" | "info">("info");
+// Grenzen der Firmware (validateSchedule)
+const MAX_STEPS = 30;
+const MAX_NOTIFICATIONS = 50;
 
 const chosenFiles = ref<Array<File>>([]);
 const fileData = ref<any>();
@@ -30,8 +30,20 @@ const foundRecipies = ref<Array<ITitleValue>>();
 const showSelection = ref(false);
 
 const temporary = ref(true);
+const uploading = ref(false);
 
-const importedBeer = ref<IImportedBeer>({
+// Rückmeldung (grün = ok, rot = Fehler, orange = Hinweis)
+const snackbar = ref<boolean>(false);
+const snackbarText = ref<string>("");
+const snackbarColor = ref<string>("success");
+
+const showMessage = (color: "success" | "error" | "warning" | "info", text: string) => {
+  snackbarColor.value = color;
+  snackbarText.value = text;
+  snackbar.value = true;
+};
+
+const emptyBeer = (): IImportedBeer => ({
   name: "",
   mashSteps: [],
   mashNotifications: [],
@@ -41,367 +53,373 @@ const importedBeer = ref<IImportedBeer>({
   boilNotificationsGrouped: [],
 });
 
+const importedBeer = ref<IImportedBeer>(emptyBeer());
+
+// verständliche Fehlermeldung beim Einlesen (statt TypeError bei fehlenden Elementen)
+class ImportError extends Error {}
+
+// erstes Element mit diesem Namen; direkte Kinder haben Vorrang (z. B. NAME des Rezepts vs. NAME des Stils)
+const childElement = (parent: Element, tag: string): Element | null => {
+  const direct = Array.from(parent.children).find((c) => c.tagName.toUpperCase() === tag);
+  if (direct != null) {
+    return direct;
+  }
+  const all = parent.getElementsByTagName(tag);
+  return all.length > 0 ? all[0] : null;
+};
+
+const childText = (parent: Element, tag: string): string | null => {
+  const el = childElement(parent, tag);
+  if (el == null || el.textContent == null) {
+    return null;
+  }
+  return el.textContent.trim();
+};
+
+// Zahl lesen (BeerXML erlaubt Nachkommastellen, früher parseInt -> 63.5 wurde 63)
+const childNumber = (parent: Element, tag: string, fallback = 0): number => {
+  const text = childText(parent, tag);
+  if (text == null || text === "") {
+    return fallback;
+  }
+  const n = Number.parseFloat(text);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+const childElements = (parent: Element, listTag: string, itemTag: string): Array<Element> => {
+  const list = childElement(parent, listTag);
+  if (list == null) {
+    return [];
+  }
+  return Array.from(list.getElementsByTagName(itemTag));
+};
+
+// BeerXML-Temperaturen sind immer °C; im °F-Modus umrechnen (eine Nachkommastelle)
+const toDeviceTemperature = (celsius: number): number => {
+  if (appStore.temperatureScale === TemperatureScale.Fahrenheit) {
+    // Fahrenheit = (Celsius * 1.8) + 32
+    return Math.round((celsius * 1.8 + 32) * 10) / 10;
+  }
+  return Math.round(celsius * 10) / 10;
+};
+
+// BeerXML-Gewichte sind in kg
+const toGrams = (kg: number): number => Math.round(kg * 1000 * 10) / 10;
+
+const amountText = (grams: number, name: string | null) => t("import.amount_of", { amount: grams, name: name ?? "" });
+
+const groupNotifications = (notifications: Array<INotification>): Array<INotification> => {
+  const result: Array<INotification> = [];
+  const grouped = groupBy(notifications, (n) => n.timeFromStart);
+  grouped.forEach((group, key) => {
+    if (group.length === 1) {
+      // only one so just add
+      result.push(group[0]);
+      return;
+    }
+
+    // else combine
+    let newName = "";
+    let newMessage = "";
+    let buzzer = false;
+
+    group.forEach((notification) => {
+      // when not yet in name add
+      if (newName.indexOf(notification.name) === -1) {
+        if (newName === "") {
+          newName = notification.name;
+        } else {
+          newName += ` / ${notification.name}`;
+        }
+      }
+      newMessage += `${notification.message}\n`;
+
+      if (notification.buzzer) {
+        buzzer = true;
+      }
+    });
+
+    result.push({
+      name: newName,
+      message: newMessage,
+      timeFromStart: key,
+      timePoint: 0,
+      buzzer,
+    });
+  });
+  return result;
+};
+
 const parseBeer = (beerToImport: Element) => {
   const beer = new ImportedBeer();
-  beer.name = beerToImport.getElementsByTagName("NAME")[0].textContent;
+  beer.name = childText(beerToImport, "NAME") || t("import.unnamed");
 
   // Convert Mash Steps
-  const mashSteps = beerToImport.getElementsByTagName("MASH")[0].getElementsByTagName("MASH_STEPS")[0].getElementsByTagName("MASH_STEP");
+  const mash = childElement(beerToImport, "MASH");
+  if (mash == null) {
+    throw new ImportError(t("import.no_mash"));
+  }
+  const mashSteps = childElements(mash, "MASH_STEPS", "MASH_STEP");
+  if (mashSteps.length === 0) {
+    throw new ImportError(t("import.no_mash_steps"));
+  }
 
-  const boilTime = Number.parseInt(beerToImport.getElementsByTagName("BOIL_TIME")[0].textContent || "0", 10);
+  const boilTime = Math.round(childNumber(beerToImport, "BOIL_TIME", 0));
   let totalMashTime = 0;
   let grainAddTime = 0;
 
-  if (mashSteps != null && mashSteps.length > 0) {
-    for (let i = 0; i < mashSteps.length; i += 1) {
-      const step = mashSteps[i];
+  for (let i = 0; i < mashSteps.length; i += 1) {
+    const step = mashSteps[i];
 
-      const stepType = step.getElementsByTagName("TYPE")[0].textContent;
-      if (stepType !== "Temperature" && stepType !== "Infusion") {
-        continue;
-      }
-
-      let stepName = step.getElementsByTagName("NAME")[0].textContent;
-
-      if (stepName == null) {
-        stepName = `Step ${i}`;
-      }
-
-      const stepTime = Number.parseInt(step.getElementsByTagName("STEP_TIME")[0].textContent || "0", 10);
-
-      let stepStepTime = 0;
-      if (step.getElementsByTagName("RAMP_TIME").length > 0) {
-        // it seems some xml's like brewfather don't always include this
-        stepStepTime = Number.parseInt(step.getElementsByTagName("RAMP_TIME")[0].textContent || "0", 10);
-      }
-
-      let stepTemperature = Number.parseInt(step.getElementsByTagName("STEP_TEMP")[0].textContent || "0", 10); // always in degree C
-
-      // convert to F when device is in F mode
-      if (appStore.temperatureScale === TemperatureScale.Fahrenheit) {
-        // Fahrenheit = (Celsius * 1.8) + 32
-        const tempF = stepTemperature * 1.8 + 32;
-        stepTemperature = Math.round(tempF);
-      }
-
-      let allowBoost = false;
-      if (i === 0) {
-        allowBoost = true;
-      }
-
-      const mashStep: IMashStep = {
-        index: i,
-        name: stepName,
-        temperature: stepTemperature,
-        stepTime: stepStepTime,
-        time: stepTime,
-        extendStepTimeIfNeeded: true,
-        allowBoost: allowBoost,
-      };
-      beer.mashSteps.push(mashStep);
-
-      // add start sparge notifiation, sprage type doesn't exist yet in beerxml
-      if (stepName?.toLowerCase().indexOf("sparge") > -1) {
-        const notification: INotification = {
-          name: "Sparge",
-          message: t("import.start_sparge"),
-          timeFromStart: totalMashTime, // time is start of this step
-          timePoint: 0,
-          buzzer: true,
-          done: false,
-        };
-
-        beer.mashNotifications.push(notification);
-      }
-
-      totalMashTime += stepStepTime + stepTime;
-
-      // grain add time is first step time
-      if (i === 0) {
-        grainAddTime = stepStepTime;
-      }
-    }
-  }
-
-  // Add grain add Notification
-  const fermentables = beerToImport.getElementsByTagName("FERMENTABLES")[0].getElementsByTagName("FERMENTABLE");
-  if (fermentables != null && fermentables.length > 0) {
-    let fermentablesText = "";
-    let lateBoilText = "";
-
-    for (let i = 0; i < fermentables.length; i += 1) {
-      const fermentable = fermentables[i];
-      const fermentableName = fermentable.getElementsByTagName("NAME")[0].textContent;
-      const fermentableAmount = Number.parseFloat(fermentable.getElementsByTagName("AMOUNT")[0].textContent || "0") * 1000; // all beerxml weight are in kg
-
-      let isMashedString: string | null = null;
-      if (fermentable.getElementsByTagName("RECOMMEND_MASH").length > 0) {
-        isMashedString = fermentable.getElementsByTagName("RECOMMEND_MASH")[0].textContent;
-      } else if (fermentable.getElementsByTagName("NOT_FERMENTABLE").length > 0) {
-        // brewfather seems to use non standard NOT_FERMENTABLE tag
-        isMashedString = fermentable.getElementsByTagName("NOT_FERMENTABLE")[0].textContent;
-      }
-
-      const isMashed = isMashedString != null && isMashedString.toLowerCase() === "true";
-
-      const afterBoilString = fermentable.getElementsByTagName("ADD_AFTER_BOIL")[0].textContent;
-      const afterBoil = afterBoilString != null && afterBoilString.toLowerCase() === "true";
-
-      if (isMashed) {
-        fermentablesText += `${fermentableAmount}g of ${fermentableName}\n`;
-      } else if (afterBoil) {
-        lateBoilText += `${fermentableAmount}g of ${fermentableName}\n`;
-      }
+    const stepType = childText(step, "TYPE");
+    if (stepType !== "Temperature" && stepType !== "Infusion") {
+      continue;
     }
 
-    if (fermentablesText !== "") {
+    const stepName = childText(step, "NAME") || t("import.step_name", { nr: i + 1 });
+
+    const stepTime = Math.round(childNumber(step, "STEP_TIME", 0));
+
+    // it seems some xml's like brewfather don't always include RAMP_TIME
+    const stepStepTime = Math.round(childNumber(step, "RAMP_TIME", 0));
+
+    if (childText(step, "STEP_TEMP") == null) {
+      throw new ImportError(t("import.invalid_step", { name: stepName }));
+    }
+    const stepTemperature = toDeviceTemperature(childNumber(step, "STEP_TEMP", 0)); // always in degree C
+
+    const mashStep: IMashStep = {
+      index: i,
+      name: stepName,
+      temperature: stepTemperature,
+      stepTime: stepStepTime,
+      time: stepTime,
+      extendStepTimeIfNeeded: true,
+      allowBoost: i === 0,
+    };
+    beer.mashSteps.push(mashStep);
+
+    // add start sparge notifiation, sprage type doesn't exist yet in beerxml
+    if (stepName.toLowerCase().indexOf("sparge") > -1) {
       const notification: INotification = {
-        name: "Fermentables",
-        message: fermentablesText,
-        timeFromStart: grainAddTime,
+        name: t("import.sparge"),
+        message: t("import.start_sparge"),
+        timeFromStart: totalMashTime, // time is start of this step
         timePoint: 0,
         buzzer: true,
+        done: false,
       };
 
       beer.mashNotifications.push(notification);
     }
 
+    totalMashTime += stepStepTime + stepTime;
+
+    // grain add time is first step time
+    if (i === 0) {
+      grainAddTime = stepStepTime;
+    }
+  }
+
+  if (beer.mashSteps.length === 0) {
+    throw new ImportError(t("import.no_mash_steps"));
+  }
+
+  // Add grain add Notification
+  const fermentables = childElements(beerToImport, "FERMENTABLES", "FERMENTABLE");
+  if (fermentables.length > 0) {
+    let fermentablesText = "";
+    let lateBoilText = "";
+
+    for (const fermentable of fermentables) {
+      const fermentableName = childText(fermentable, "NAME");
+      const fermentableAmount = toGrams(childNumber(fermentable, "AMOUNT", 0));
+
+      let isMashedString: string | null = childText(fermentable, "RECOMMEND_MASH");
+      if (isMashedString == null) {
+        // brewfather seems to use non standard NOT_FERMENTABLE tag
+        isMashedString = childText(fermentable, "NOT_FERMENTABLE");
+      }
+      const isMashed = isMashedString != null && isMashedString.toLowerCase() === "true";
+
+      const afterBoilString = childText(fermentable, "ADD_AFTER_BOIL");
+      const afterBoil = afterBoilString != null && afterBoilString.toLowerCase() === "true";
+
+      if (isMashed) {
+        fermentablesText += `${amountText(fermentableAmount, fermentableName)}\n`;
+      } else if (afterBoil) {
+        lateBoilText += `${amountText(fermentableAmount, fermentableName)}\n`;
+      }
+    }
+
+    if (fermentablesText !== "") {
+      beer.mashNotifications.push({
+        name: t("import.fermentables"),
+        message: fermentablesText,
+        timeFromStart: grainAddTime,
+        timePoint: 0,
+        buzzer: true,
+      });
+    }
+
     if (lateBoilText !== "") {
-      const notification: INotification = {
-        name: "Late Additions",
+      beer.boilNotifications.push({
+        name: t("import.late_additions"),
         message: lateBoilText,
         timeFromStart: boilTime,
         timePoint: 0,
         buzzer: true,
-      };
-
-      beer.boilNotifications.push(notification);
+      });
     }
   }
 
   // Convert Boil Steps
-  let boilTemp = 100;
+  let boilTempC = 100;
 
   // Some beerxmls seems to include eqyuipent that can contain biol settings in C
-  if (beerToImport.getElementsByTagName("EQUIPMENT").length > 0) {
-    const equipment = beerToImport.getElementsByTagName("EQUIPMENT")[0];
-    if (equipment.getElementsByTagName("BOILING_POINT").length > 0) {
-      boilTemp = Number.parseInt(equipment.getElementsByTagName("BOILING_POINT")[0].textContent || "0", 10);
+  const equipment = childElement(beerToImport, "EQUIPMENT");
+  if (equipment != null) {
+    const bp = childNumber(equipment, "BOILING_POINT", 0);
+    if (bp > 0) {
+      boilTempC = bp;
     }
   }
 
-  // convert to F when device is in F mode
-  if (appStore.temperatureScale === TemperatureScale.Fahrenheit) {
-    // Fahrenheit = (Celsius * 1.8) + 32
-    const tempF = boilTemp * 1.8 + 32;
-    boilTemp = Math.round(tempF);
-  }
-
-  const boilStep: IMashStep = {
+  beer.boilSteps.push({
     index: 0,
-    name: "Boil",
-    temperature: boilTemp,
+    name: t("import.boil"),
+    temperature: toDeviceTemperature(boilTempC),
     stepTime: 0,
     time: boilTime,
     extendStepTimeIfNeeded: true,
     allowBoost: true,
-  };
-  beer.boilSteps.push(boilStep);
+  });
 
   // Convert Hops to Notifications
-  const hops = beerToImport.getElementsByTagName("HOPS")[0].getElementsByTagName("HOP");
-  if (hops != null && hops.length > 0) {
-    for (let i = 0; i < hops.length; i += 1) {
-      const hop = hops[i];
-      const hopUse = hop.getElementsByTagName("USE")[0].textContent || "";
+  const hops = childElements(beerToImport, "HOPS", "HOP");
+  for (const hop of hops) {
+    const hopUse = childText(hop, "USE") || "";
 
-      // we don't run that long, dry hop is not our job
-      if (hopUse === "Dry Hop" || hopUse === "Dry") {
-        continue;
-      }
+    // we don't run that long, dry hop is not our job
+    if (hopUse === "Dry Hop" || hopUse === "Dry") {
+      continue;
+    }
 
-      const hopName = hop.getElementsByTagName("NAME")[0].textContent;
-      const hopAmount = Number.parseFloat(hop.getElementsByTagName("AMOUNT")[0].textContent || "0") * 1000; // all beerxml weight are in kg
-      const hopInfusTime = Number.parseInt(hop.getElementsByTagName("TIME")[0].textContent || "0", 10); // this is not the add time but the infusion time
+    const hopName = childText(hop, "NAME");
+    const hopAmount = toGrams(childNumber(hop, "AMOUNT", 0));
+    const hopInfusTime = Math.round(childNumber(hop, "TIME", 0)); // this is not the add time but the infusion time
 
-      if (hopUse === "Boil") {
-        const hopAddTime = boilTime - hopInfusTime;
-
-        const notification: INotification = {
-          name: "Hop",
-          message: `${hopAmount}g of ${hopName}`,
-          timeFromStart: hopAddTime,
-          timePoint: 0,
-          buzzer: true,
-        };
-
-        beer.boilNotifications.push(notification);
-      } else if (hopUse === "Mash") {
-        const hopAddTime = totalMashTime - hopInfusTime;
-
-        const notification: INotification = {
-          name: "Hop",
-          message: `${hopAmount}g of ${hopName}`,
-          timeFromStart: hopAddTime,
-          timePoint: 0,
-          buzzer: true,
-        };
-
-        beer.mashNotifications.push(notification);
-      }
+    if (hopUse === "Boil") {
+      beer.boilNotifications.push({
+        name: t("import.hop"),
+        message: amountText(hopAmount, hopName),
+        timeFromStart: Math.max(0, boilTime - hopInfusTime),
+        timePoint: 0,
+        buzzer: true,
+      });
+    } else if (hopUse === "Mash") {
+      beer.mashNotifications.push({
+        name: t("import.hop"),
+        message: amountText(hopAmount, hopName),
+        timeFromStart: Math.max(0, totalMashTime - hopInfusTime),
+        timePoint: 0,
+        buzzer: true,
+      });
     }
   }
 
   // Convert Misc like herbs etc
-  const miscs = beerToImport.getElementsByTagName("MISCS")[0].getElementsByTagName("MISC");
-  if (miscs != null && miscs.length > 0) {
-    for (let i = 0; i < miscs.length; i += 1) {
-      const misc = miscs[i];
-      const miscUse = misc.getElementsByTagName("USE")[0].textContent || "";
+  const miscs = childElements(beerToImport, "MISCS", "MISC");
+  for (const misc of miscs) {
+    const miscUse = childText(misc, "USE") || "";
 
-      if (miscUse === "Primary") {
-        continue;
-      }
+    if (miscUse === "Primary") {
+      continue;
+    }
 
-      const miscName = misc.getElementsByTagName("NAME")[0].textContent;
-      const miscType = misc.getElementsByTagName("TYPE")[0].textContent;
-      const miscInfusTime = Number.parseInt(misc.getElementsByTagName("TIME")[0].textContent || "0", 10); // this is not the add time but the infusion time
-      const miscAmount = Number.parseFloat(misc.getElementsByTagName("AMOUNT")[0].textContent || "0") * 1000; // all beerxml weight are in kg
+    const miscName = childText(misc, "NAME");
+    const miscType = childText(misc, "TYPE") || t("import.misc");
+    const miscInfusTime = Math.round(childNumber(misc, "TIME", 0)); // this is not the add time but the infusion time
+    const miscAmount = toGrams(childNumber(misc, "AMOUNT", 0));
 
-      if (miscUse === "Boil") {
-        const miscAddTime = boilTime - miscInfusTime;
-
-        const notification: INotification = {
-          name: `${miscType}`,
-          message: `${miscAmount}g of ${miscName}`,
-          timeFromStart: miscAddTime,
-          timePoint: 0,
-          buzzer: true,
-        };
-
-        beer.boilNotifications.push(notification);
-      } else if (miscUse === "Mash") {
-        const notification: INotification = {
-          name: `${miscType}`,
-          message: `${miscAmount}g of ${miscName}`,
-          timeFromStart: 0,
-          timePoint: 0,
-          buzzer: true,
-        };
-
-        beer.mashNotifications.push(notification);
-      }
+    if (miscUse === "Boil") {
+      beer.boilNotifications.push({
+        name: miscType,
+        message: amountText(miscAmount, miscName),
+        timeFromStart: Math.max(0, boilTime - miscInfusTime),
+        timePoint: 0,
+        buzzer: true,
+      });
+    } else if (miscUse === "Mash") {
+      beer.mashNotifications.push({
+        name: miscType,
+        message: amountText(miscAmount, miscName),
+        timeFromStart: 0,
+        timePoint: 0,
+        buzzer: true,
+      });
     }
   }
 
   // we need to group our notifications on time and merge
-  const groupedMash = groupBy(beer.mashNotifications, (n) => n.timeFromStart);
-  beer.mashNotificationsGrouped = [];
-  groupedMash.forEach((group, key) => {
-    if (group.values.length === 1) {
-      // only one so just add
-      beer.mashNotificationsGrouped.push(group[0]);
-    } else {
-      // else combine
-      let newName = "";
-      let newMessage = "";
-      let buzzer = false;
-
-      group.forEach((notification) => {
-        // when not yet in name add
-        if (newName.indexOf(notification.name) === -1) {
-          if (newName === "") {
-            newName = notification.name;
-          } else {
-            newName += ` / ${notification.name}`;
-          }
-        }
-        newMessage += `${notification.message}\n`;
-
-        if (notification.buzzer) {
-          buzzer = true;
-        }
-      });
-
-      const newNotification: INotification = {
-        name: newName,
-        message: newMessage,
-        timeFromStart: key,
-        timePoint: 0,
-        buzzer,
-      };
-      beer.mashNotificationsGrouped.push(newNotification);
-    }
-  });
-
-  const groupedBoil = groupBy(beer.boilNotifications, (n) => n.timeFromStart);
-  beer.boilNotificationsGrouped = [];
-  groupedBoil.forEach((group, key) => {
-    if (group.values.length === 1) {
-      // only one so just add
-      beer.boilNotificationsGrouped.push(group[0]);
-    } else {
-      // else combine
-      let newName = "";
-      let newMessage = "";
-      let buzzer = false;
-
-      group.forEach((notification) => {
-        // when not yet in name add
-        if (newName.indexOf(notification.name) === -1) {
-          if (newName === "") {
-            newName = notification.name;
-          } else {
-            newName += ` / ${notification.name}`;
-          }
-        }
-        newMessage += `${notification.message}\n`;
-
-        if (notification.buzzer) {
-          buzzer = true;
-        }
-      });
-
-      const newNotification: INotification = {
-        name: newName,
-        message: newMessage,
-        timeFromStart: key,
-        timePoint: 0,
-        buzzer,
-      };
-      beer.boilNotificationsGrouped.push(newNotification);
-    }
-  });
+  beer.mashNotificationsGrouped = groupNotifications(beer.mashNotifications);
+  beer.boilNotificationsGrouped = groupNotifications(beer.boilNotifications);
 
   importedBeer.value = beer;
+
+  if (beer.mashSteps.length > MAX_STEPS || beer.mashNotificationsGrouped.length > MAX_NOTIFICATIONS || beer.boilNotificationsGrouped.length > MAX_NOTIFICATIONS) {
+    showMessage("warning", t("import.too_many_entries", { steps: MAX_STEPS, notifications: MAX_NOTIFICATIONS }));
+  }
+};
+
+// Einlesen absichern: unerwartetes Format -> verständliche Meldung statt Absturz
+const tryParseBeer = (beerToImport: Element) => {
+  try {
+    parseBeer(beerToImport);
+  } catch (error: any) {
+    importedBeer.value = emptyBeer();
+    if (error instanceof ImportError) {
+      showMessage("error", error.message);
+    } else {
+      console.error(error);
+      showMessage("error", t("import.parse_error", { error: String(error?.message ?? error) }));
+    }
+  }
 };
 
 const parseFile = () => {
-  const parser = new DOMParser();
-  xmlDoc.value = parser.parseFromString(fileData.value, "text/xml");
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(fileData.value, "text/xml");
 
-  const recipeCount = xmlDoc.value.getElementsByTagName("RECIPE").length;
-  if (recipeCount === 0) {
-    alert.value = t("import.no_recipes");
-    alertType.value = "warning";
-  } else if (recipeCount === 1) {
-    const firstBeer = xmlDoc.value.getElementsByTagName("RECIPE")[0];
-
-    parseBeer(firstBeer);
-  } else {
-    foundRecipies.value = [];
-    const recipes = xmlDoc.value.getElementsByTagName("RECIPE");
-
-    for (let i = 0; i < recipes.length; i += 1) {
-      const name = recipes[i].getElementsByTagName("NAME")[0].textContent;
-      foundRecipies.value.push({
-        title: name || "unnamed",
-        value: i,
-      });
+    if (doc.getElementsByTagName("parsererror").length > 0) {
+      showMessage("error", t("import.invalid_xml"));
+      return;
     }
+    xmlDoc.value = doc;
 
-    // Show dialog to select a beer
-    showSelection.value = true;
+    const recipes = doc.getElementsByTagName("RECIPE");
+    if (recipes.length === 0) {
+      showMessage("warning", t("import.no_recipes"));
+    } else if (recipes.length === 1) {
+      tryParseBeer(recipes[0]);
+    } else {
+      foundRecipies.value = [];
+
+      for (let i = 0; i < recipes.length; i += 1) {
+        const name = childText(recipes[i], "NAME");
+        foundRecipies.value.push({
+          title: name || t("import.unnamed"),
+          value: i,
+        });
+      }
+
+      // Show dialog to select a beer
+      showSelection.value = true;
+    }
+  } catch (error: any) {
+    console.error(error);
+    showMessage("error", t("import.parse_error", { error: String(error?.message ?? error) }));
   }
 };
 
@@ -414,37 +432,54 @@ const selectBeer = (args: any) => {
 
   if (args.id > -1) {
     const beer = xmlDoc.value.getElementsByTagName("RECIPE")[args.id];
-    parseBeer(beer);
+    if (beer != null) {
+      tryParseBeer(beer);
+    }
   }
 };
 
 const fileSelected = (event: any) => {
   if (chosenFiles.value == null || chosenFiles.value.length === 0) {
-    alert.value = t("import.no_file_choosen");
-    alertType.value = "warning";
+    showMessage("warning", t("import.no_file_choosen"));
+    return;
   }
 
   const file: Blob = chosenFiles.value[0];
   const reader = new FileReader();
-  reader.readAsText(file);
   reader.onload = () => {
     fileData.value = reader.result;
     parseFile();
   };
+  reader.onerror = () => {
+    showMessage("error", t("import.read_error"));
+  };
+  reader.readAsText(file);
 };
 
 const refreshAppStoreSchedules = async () => {
   await appStore.getMashSchedules();
 };
 
+const sendSchedule = async (schedule: IMashSchedule) => {
+  const requestData = {
+    command: temporary.value ? "SetMashSchedule" : "SaveMashSchedule",
+    data: schedule,
+  };
+  return await webConn?.doPostRequest(requestData);
+};
+
 const upload = async () => {
+  if (uploading.value) {
+    return;
+  }
+
   if (importedBeer.value == null || importedBeer.value.name == null || importedBeer.value.name === "") {
-    alert.value = t("import.import_first");
-    alertType.value = "warning";
+    showMessage("warning", t("import.import_first"));
     return;
   }
 
   const mashName = `${importedBeer.value.name} (Mash)`;
+  const boilName = `${importedBeer.value.name} (Boil)`;
 
   const newMashSchedule: IMashSchedule = {
     name: mashName,
@@ -454,20 +489,6 @@ const upload = async () => {
     notifications: [...importedBeer.value.mashNotificationsGrouped],
   };
 
-  const requestData = {
-    command: temporary.value ? "SetMashSchedule" : "SaveMashSchedule",
-    data: newMashSchedule,
-  };
-
-  const result = await webConn?.doPostRequest(requestData);
-
-  if (result?.message != null) {
-    alertType.value = "error";
-    alert.value = result?.message;
-  }
-
-  const boilName = `${importedBeer.value.name} (Boil)`;
-
   const newBoilSchedule: IMashSchedule = {
     name: boilName,
     boil: true,
@@ -476,21 +497,27 @@ const upload = async () => {
     notifications: [...importedBeer.value.boilNotificationsGrouped],
   };
 
-  const requestData2 = {
-    command: temporary.value ? "SetMashSchedule" : "SaveMashSchedule",
-    data: newBoilSchedule,
-  };
+  uploading.value = true;
+  try {
+    const result = await sendSchedule(newMashSchedule);
+    if (result === undefined || !result.success) {
+      const msg = result?.message ? `${t("import.mash_failed")}: ${result.message}` : t("import.mash_failed");
+      showMessage("error", msg);
+      return;
+    }
 
-  const result2 = await webConn?.doPostRequest(requestData2);
+    const result2 = await sendSchedule(newBoilSchedule);
+    if (result2 === undefined || !result2.success) {
+      const msg = result2?.message ? `${t("import.boil_failed")}: ${result2.message}` : t("import.boil_failed");
+      showMessage("error", msg);
+      refreshAppStoreSchedules();
+      return;
+    }
 
-  if (result2?.message != null) {
-    alertType.value = "error";
-    alert.value = result2?.message;
-  } else {
-    alertType.value = "info";
-    alert.value = "Schedules Imported!";
-
+    showMessage("success", t("import.imported"));
     refreshAppStoreSchedules();
+  } finally {
+    uploading.value = false;
   }
 };
 
@@ -502,8 +529,7 @@ const temporaryChanged = () => {
 
     const count = appStore.mashSchedules.filter((s) => s.name !== mashName && s.name !== boilName).length;
     if (count > appStore.maxSchedules.valueOf() - 2) {
-      alert.value = `Only ${appStore.maxSchedules} Schedules can be saved!`;
-      alertType.value = "warning";
+      showMessage("warning", t("import.max_schedules", { max: appStore.maxSchedules }));
       temporary.value = true;
     }
   }
@@ -511,13 +537,11 @@ const temporaryChanged = () => {
 </script>
 
 <template>
-  <v-container class="spacing-playground pa-6" fluid>
-    <v-alert :type="alertType" v-if="alert" closable @click:close="alert = ''">{{ alert }}</v-alert>
-
+  <v-container class="pa-0" fluid>
     <v-dialog v-model="showSelection" max-width="500px">
       <v-card>
         <v-toolbar density="compact" color="dialog-header">
-          <v-toolbar-title>{{t('import.select_beer')}}</v-toolbar-title>
+          <v-toolbar-title>{{ t('import.select_beer') }}</v-toolbar-title>
         </v-toolbar>
 
         <v-card-text>
@@ -529,7 +553,7 @@ const temporaryChanged = () => {
         <v-card-actions>
           <v-spacer />
           <v-btn color="blue-darken-1" variant="text" @click="showSelection = false">
-            Cancel
+            {{ t('general.cancel') }}
           </v-btn>
         </v-card-actions>
       </v-card>
@@ -537,25 +561,17 @@ const temporaryChanged = () => {
 
     <v-form fast-fail @submit.prevent>
       <v-row>
-        <v-file-input :label='t("import.import_beer")' accept="text/xml" :multiple="false" v-model="chosenFiles" @change="fileSelected" />
+        <v-file-input :label='t("import.import_beer")' accept=".xml,text/xml" :multiple="false" v-model="chosenFiles" @change="fileSelected" />
       </v-row>
       <v-row>
         <v-col cols="12" sm="6" md="6" lg="3">
           <v-text-field v-model="importedBeer.name" readonly :label='t("import.name")' />
         </v-col>
-        <v-col cols="12" md="3">
-          <v-switch v-model="temporary" label="Temporary" color="green" @change="temporaryChanged">
-            <template v-slot:append>
-              <v-tooltip :text='t("import.temporary_tooltip")'>
-                <template v-slot:activator="{ props }">
-                  <v-icon size="small" v-bind="props">{{ mdiHelp }}</v-icon>
-                </template>
-              </v-tooltip>
-            </template>
-          </v-switch>
+        <v-col cols="12" md="6">
+          <v-switch v-model="temporary" :label='t("import.temporary")' color="green" @change="temporaryChanged" :hint='t("import.temporary_tooltip")' persistent-hint />
         </v-col>
         <v-col cols="12" md="3">
-          <v-btn color="success" class="mt-4 mr-2" @click="upload"> {{t("import.import")}} </v-btn>
+          <v-btn color="primary" variant="flat" class="mt-4 mr-2" :loading="uploading" :disabled="uploading" @click="upload"> {{ t("import.import") }} </v-btn>
         </v-col>
       </v-row>
       <v-row>
@@ -579,6 +595,13 @@ const temporaryChanged = () => {
         </v-col>
       </v-row>
     </v-form>
+
+    <v-snackbar v-model="snackbar" :color="snackbarColor" :timeout="snackbarColor === 'error' ? 8000 : 4000">
+      {{ snackbarText }}
+      <template v-slot:actions>
+        <v-btn variant="text" @click="snackbar = false">{{ t("general.close") }}</v-btn>
+      </template>
+    </v-snackbar>
   </v-container>
 
 </template>

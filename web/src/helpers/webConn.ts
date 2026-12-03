@@ -1,5 +1,10 @@
 // Wrapper function for webrequests so we can change the used class or total backend logic
 import type { IApiResult } from "@/interfaces/IApiResult";
+import { ref } from "vue";
+
+// Verbindungszustand für die ganze Oberfläche (Banner im Layout)
+export const connectionOk = ref<boolean>(true);
+export const lastContact = ref<number | null>(null);
 
 export default class WebConn {
   public rootUrl: string | null = null;
@@ -8,35 +13,44 @@ export default class WebConn {
     this.rootUrl = rootUrl;
   }
 
-  doPostRequest(data: any): Promise<IApiResult> {
-    return new Promise((resolve, reject) => {
-      const url = `${this.rootUrl}api`;
+  // Liefert immer ein Ergebnis (nie reject): Netzwerkfehler, Timeout und HTTP-Fehler werden zu
+  // success=false mit Meldung. Früher: kein Timeout (hängende Anfragen stapelten sich alle 3 s),
+  // HTTP-Fehler wurden als JSON geparst, Netzwerkfehler als unbehandelte Promise-Rejection.
+  async doPostRequest(data: any, timeoutMs = 8000): Promise<IApiResult> {
+    const url = `${this.rootUrl}api`;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
-      const response = fetch(url, {
-        method: "POST", // *GET, POST, PUT, DELETE, etc.
-        mode: "cors", // no-cors, *cors, same-origin //no-cors doesn't give any data, only gives error about json parse (bug?)
-        cache: "no-cache", // *default, no-cache, reload, force-cache, only-if-cached
-        credentials: "omit", // include, *same-origin, omit
+    try {
+      const result = await fetch(url, {
+        method: "POST",
+        mode: "cors",
+        cache: "no-cache",
+        credentials: "omit",
         headers: {
           "Content-Type": "application/json",
         },
-        // redirect: "follow", // manual, *follow, error
-        // referrerPolicy: "no-referrer", // no-referrer, *no-referrer-when-downgrade, origin, origin-when-cross-origin, same-origin, strict-origin, strict-origin-when-cross-origin, unsafe-url
-        body: JSON.stringify(data), // body data type must match "Content-Type" header
-      })
-        .then((result) => {
-          const apiResult = result.json();
-          resolve(apiResult);
-        })
-        .catch((error) => {
-          console.error(error);
-          const apiResult: IApiResult = {
-            success: false,
-            data: null,
-            message: error,
-          };
-          reject(apiResult);
-        });
-    });
+        body: JSON.stringify(data),
+        signal: controller.signal,
+      });
+
+      if (!result.ok) {
+        // HTTP-Fehler (z. B. 431 Header zu lang, 403, 500): die Oberfläche bekommt keine Daten ->
+        // wie ein Verbindungsproblem behandeln, sonst sähe der Nutzer veraltete Werte als aktuell
+        connectionOk.value = false;
+        const text = await result.text().catch(() => "");
+        return { success: false, data: null, message: text || `HTTP ${result.status}` };
+      }
+      const json = (await result.json()) as IApiResult;
+      connectionOk.value = true;
+      lastContact.value = Date.now();
+      return json;
+    } catch (error: any) {
+      connectionOk.value = false;
+      const message = error?.name === "AbortError" ? "Timeout" : String(error?.message ?? error);
+      return { success: false, data: null, message };
+    } finally {
+      window.clearTimeout(timer);
+    }
   }
 }

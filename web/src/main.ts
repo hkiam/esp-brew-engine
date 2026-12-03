@@ -14,15 +14,14 @@ import de from "../locales/de.json";
 import en from "../locales/en.json";
 import nl from "../locales/nl.json";
 
-// Pina Store
-import { createPinia } from "pinia";
-
 // Plugins
 import { registerPlugins } from "@/plugins";
 import App from "./App.vue";
 import { getBrowserLocale } from "./helpers/locale";
 import WebConn from "./helpers/webConn";
 import { useAppStore } from "./store/app";
+import { useLiveStore } from "./store/live";
+import "./styles/main.css";
 
 // Configure i18n
 const i18n = createI18n({
@@ -32,18 +31,14 @@ const i18n = createI18n({
   legacy: false,
 });
 
-const pinia = createPinia();
 const app = createApp(App);
 
+// registriert Vuetify, Router und Pinia (früher zusätzlich eine zweite Pinia-Instanz)
 registerPlugins(app);
-app.use(pinia);
 
-let rootUrl = `${window.location.origin}/`;
+const rootUrl = `${window.location.origin}/`;
 
-// Swap for development, so we can run localy but send api to brewengine
-if (import.meta.env.MODE === "development") {
-  rootUrl = "http://brewengine/";
-}
+// Entwicklung: der Vite-Dev-Server leitet /api an den ESP weiter (BREW_TARGET) oder simuliert ihn (MOCK=1)
 
 const webConn = new WebConn(rootUrl);
 app.provide("webConn", webConn);
@@ -52,6 +47,9 @@ app.provide("webConn", webConn);
 const appStore = useAppStore();
 appStore.rootUrl = rootUrl;
 appStore.getSystemSettings();
+
+// Live-Daten global pollen (Kopfzeile, Hinweise auf allen Seiten)
+useLiveStore().start(webConn);
 
 app.use(i18n);
 app.mount("#app");

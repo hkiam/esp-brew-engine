@@ -2,6 +2,7 @@
 #define _MashStep_H_
 
 #include "nlohmann_json.hpp"
+#include "json-util.h"
 using namespace std;
 using json = nlohmann::json;
 
@@ -10,7 +11,7 @@ class MashStep
 public:
     uint index;
     string name;
-    int temperature;
+    float temperature; // früher int: keine Rasten wie 63,5 °C möglich
     int stepTime;
     int time;
     bool extendStepTimeIfNeeded; // if true, we extend the step time untit we reach our temperatue
@@ -33,21 +34,13 @@ public:
 
     void from_json(const json &jsonData)
     {
-        this->index = jsonData["index"].get<int>();
-        this->name = jsonData["name"].get<string>();
-        this->temperature = jsonData["temperature"].get<int>();
-        this->stepTime = jsonData["stepTime"].get<int>();
-        this->time = jsonData["time"].get<int>();
-        this->extendStepTimeIfNeeded = jsonData["extendStepTimeIfNeeded"].get<bool>();
-
-        if (jsonData.contains("allowBoost"))
-        {
-            this->allowBoost = jsonData["allowBoost"].get<bool>();
-        }
-        else
-        {
-            this->allowBoost = false;
-        }
+        this->index = jsonData.at("index").get<int>();
+        this->name = jsonutil::optString(jsonData, "name", "");
+        this->temperature = jsonData.at("temperature").get<float>();
+        this->stepTime = jsonData.at("stepTime").get<int>();
+        this->time = jsonData.at("time").get<int>();
+        this->extendStepTimeIfNeeded = jsonutil::optBool(jsonData, "extendStepTimeIfNeeded", false);
+        this->allowBoost = jsonutil::optBool(jsonData, "allowBoost", false);
     }
 
 protected:

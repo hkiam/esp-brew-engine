@@ -134,4 +134,37 @@ menu "BrewEngine Config"
             Default time between pid calc and ajust, since water heating is a slow proccess this works best at 60sec.
 
 
+    config GF_BLE_ENABLED
+        bool "Grainfather app support (BLE, G30 protocol)"
+        default y
+        select BT_ENABLED
+        select BT_NIMBLE_ENABLED
+        help
+            Emulates a Grainfather G30 controller over Bluetooth LE so the official
+            Grainfather app can control the kettle (heat, setpoint, pump, recipes, timers).
+
+    config GF_BLE_NAME
+        string "BLE advertising name"
+        default "Grain"
+        depends on GF_BLE_ENABLED
+        help
+            The Android app filters scan results by this exact name. Keep "Grain"
+            unless you know what you are doing.
+
+    config API_STRICT_HOST
+        bool "Web API: only accept own hostname or IP addresses (DNS rebinding protection)"
+        default y
+        help
+            Rejects API requests whose Host header is neither an IP address nor the configured
+            hostname, optionally with a common local domain (.local, .lan, .home, .home.arpa,
+            .localdomain, .fritz.box, .internal, .intranet, .box).
+            Disable if you access the controller through another DNS alias.
+
+    config API_CORS_ORIGIN
+        string "Web API: allowed CORS origin (development only)"
+        default ""
+        help
+            Leave empty for production. For web development with "yarn dev" set it to the dev
+            server origin, e.g. http://localhost:3000. Requests from any other foreign origin are rejected.
+
 endmenu
